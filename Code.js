@@ -1,42 +1,62 @@
 // ==========================================
-// CONFIGURATION - FILL THESE 2 IN
+// CONFIGURATION
 // ==========================================
+// API keys are NOT stored in this file (the GitHub repo is public).
+// Add them in the Apps Script editor: Project Settings (gear icon) > Script Properties
+//   PRIMARY_API_KEY  = a Gemini key (AQ... / AIza...) OR a Claude key (sk-ant-...)
+//   BACKUP_API_KEY   = optional second key for automatic failover
 const SPREADSHEET_ID = SpreadsheetApp.getActiveSpreadsheet().getId();
-
-// Paste a Gemini key (AQ... / AIza...) OR a Claude key (sk-ant-...) here:
-const PRIMARY_API_KEY = '[API_KEY]';
-
-// OPTIONAL: Paste a backup key here (e.g., Claude if Gemini is primary) for automatic 503 failover, or leave blank '':
-const BACKUP_API_KEY = '';
+const PRIMARY_API_KEY = getSecret_('PRIMARY_API_KEY');
+const BACKUP_API_KEY = getSecret_('BACKUP_API_KEY');
 
 const EMAILS_SHEET_NAME = 'Emails Log';
 const TASKS_SHEET_NAME = 'Extracted Tasks';
 const LABEL_NAME = '✓';
-const MAX_THREADS_PER_RUN = 10; 
+const MAX_THREADS_PER_RUN = 10;
+const SEARCH_PAGE_SIZE = 50;        // threads fetched per search page while looking for unprocessed ones
+const MAX_THREADS_SCANNED = 200;    // safety cap on how far back each run looks
+const MARKER_PREFIX = 'T_';         // Script Property key prefix: T_<threadId> = <lastMessageId>|<epochMs>
+const MARKER_DAYS_TO_KEEP = 7;
 const MY_EMAIL = Session.getActiveUser().getEmail();
 
 // ==========================================
 // MAIN FUNCTION
 // ==========================================
 function syncRecentEmailsToAppSheet() {
+  // Prevent two overlapping trigger runs from processing the same emails twice
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) {
+    Logger.log("Previous run still in progress. Skipping this run.");
+    return;
+  }
+
+  try {
+    runSync_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function runSync_() {
   const startTime = Date.now();
   let label = GmailApp.getUserLabelByName(LABEL_NAME);
   if (!label) {
     label = GmailApp.createLabel(LABEL_NAME);
   }
 
-  const query = '(in:inbox OR in:sent) -category:promotions -category:social -category:forums -label:' + LABEL_NAME + ' newer_than:1d';
-  const threads = GmailApp.search(query, 0, MAX_THREADS_PER_RUN);
+  const props = PropertiesService.getScriptProperties();
+  const threads = findUnprocessedThreads_(props, label);
 
   if (threads.length === 0) {
     Logger.log("No new unprocessed emails found.");
+    cleanupOldSheetLogs();
     return;
   }
 
   const emailsToAnalyze = [];
   const threadMap = {};
   const autoIgnoredRows = [];
-  const threadsToLabel = [];
+  const autoIgnoredThreads = [];
 
   threads.forEach(thread => {
     const threadId = thread.getId();
@@ -46,10 +66,12 @@ function syncRecentEmailsToAppSheet() {
     const recipient = lastMessage.getTo();
     const subject = thread.getFirstMessageSubject() || "(No Subject)";
     const timestamp = lastMessage.getDate().toISOString();
-    const direction = sender.includes(MY_EMAIL) ? 'Outbound' : 'Inbound';
+    const direction = isFromMe_(sender) ? 'Outbound' : 'Inbound';
 
-    const isAutomated = /no-?reply|noreply|mailer-daemon|notifications@|donotreply/i.test(sender) ||
-                        Boolean(lastMessage.getHeader("List-Unsubscribe"));
+    // Only obvious machine senders are skipped without AI. Bulk mail (List-Unsubscribe)
+    // still goes to the AI, because invoices, bookings and CRMs often carry that header too.
+    const isNoReply = /no-?reply|mailer-daemon|donotreply|do-not-reply/i.test(sender);
+    const isBulk = Boolean(lastMessage.getHeader("List-Unsubscribe"));
 
     const recentMessages = messages.slice(-2);
     let compactBody = '';
@@ -58,18 +80,10 @@ function syncRecentEmailsToAppSheet() {
                      msg.getPlainBody().replace(/\s+/g, ' ').trim().substring(0, 1200) + '\n';
     });
 
-    if (isAutomated && direction === 'Inbound') {
-      autoIgnoredRows.push([
-        threadId, direction, sender, recipient, subject,
-        compactBody.substring(0, 2000), timestamp, false, "Auto-Skipped (Newsletter/No-Reply)"
-      ]);
-      threadsToLabel.push(thread);
-      return;
-    }
-
-    threadMap[threadId] = {
+    const info = {
       thread: thread,
       threadId: threadId,
+      lastMessageId: lastMessage.getId(),
       direction: direction,
       sender: sender,
       recipient: recipient,
@@ -78,9 +92,20 @@ function syncRecentEmailsToAppSheet() {
       timestamp: timestamp
     };
 
+    if (isNoReply && direction === 'Inbound') {
+      autoIgnoredRows.push([
+        threadId, direction, sender, recipient, subject,
+        compactBody.substring(0, 2000), timestamp, false, "Auto-Skipped (No-Reply Sender)"
+      ]);
+      autoIgnoredThreads.push(info);
+      return;
+    }
+
+    threadMap[threadId] = info;
     emailsToAnalyze.push({
       threadId: threadId,
       direction: direction,
+      isBulkMail: isBulk,
       timestamp: timestamp,
       subject: subject,
       body: compactBody
@@ -92,28 +117,37 @@ function syncRecentEmailsToAppSheet() {
   if (emailsToAnalyze.length > 0) {
     aiResponse = routeBatchToAI(emailsToAnalyze, PRIMARY_API_KEY);
 
-    if (!aiResponse.success && BACKUP_API_KEY && BACKUP_API_KEY.trim() !== '') {
-      Logger.log("Primary AI failed—automatically switching to Backup API Key...");
+    if (!aiResponse.success && BACKUP_API_KEY) {
+      Logger.log("Primary AI failed. Switching to backup API key...");
       aiResponse = routeBatchToAI(emailsToAnalyze, BACKUP_API_KEY);
     }
   }
 
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+
   if (!aiResponse.success) {
-    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     bulkAppendRows(ss.getSheetByName(EMAILS_SHEET_NAME), autoIgnoredRows);
-    if (threadsToLabel.length > 0) label.addToThreads(threadsToLabel);
-    Logger.log("AI temporarily unavailable—left " + emailsToAnalyze.length + " email(s) unlabeled to retry on next run.");
+    markProcessed_(props, label, autoIgnoredThreads);
+    Logger.log("AI temporarily unavailable. Left " + emailsToAnalyze.length + " email(s) to retry on next run.");
     return;
   }
 
   // 2. Prepare bulk rows for Google Sheets & create Google Tasks
   const emailLogRows = [...autoIgnoredRows];
   const taskLogRows = [];
+  const processedThreads = [...autoIgnoredThreads];
 
   Object.keys(threadMap).forEach(threadId => {
     const info = threadMap[threadId];
     const aiResult = aiResponse.results[threadId];
-    const hasTask = Boolean(aiResult && aiResult.actionRequired === true && aiResult.taskTitle);
+
+    if (!aiResult) {
+      // The AI skipped this thread. Leave it unprocessed so the next run retries it.
+      Logger.log("No AI result for thread " + threadId + ". Will retry next run.");
+      return;
+    }
+
+    const hasTask = Boolean(aiResult.actionRequired === true && aiResult.taskTitle);
 
     emailLogRows.push([
       info.threadId,
@@ -142,23 +176,98 @@ function syncRecentEmailsToAppSheet() {
       ]);
     }
 
-    threadsToLabel.push(info.thread);
+    processedThreads.push(info);
   });
 
   // 3. Bulk write all rows to Google Sheets
-  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   bulkAppendRows(ss.getSheetByName(EMAILS_SHEET_NAME), emailLogRows);
   bulkAppendRows(ss.getSheetByName(TASKS_SHEET_NAME), taskLogRows);
 
-  // 4. Bulk apply ✓ label
-  if (threadsToLabel.length > 0) {
-    label.addToThreads(threadsToLabel);
-  }
+  // 4. Remember which message each thread was processed up to, and apply the ✓ label
+  markProcessed_(props, label, processedThreads);
 
   const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(2);
-  Logger.log("Done! Processed " + threads.length + " threads (" + emailsToAnalyze.length + " sent to AI) in " + elapsedSec + "s.");
-  
+  Logger.log("Done! Processed " + processedThreads.length + " threads (" + emailsToAnalyze.length + " sent to AI) in " + elapsedSec + "s.");
+
   cleanupOldSheetLogs();
+}
+
+// ==========================================
+// PROCESSED-THREAD TRACKING
+// ==========================================
+// A thread is "processed" up to a specific message. When someone replies, the thread
+// has a new last message, so it is picked up again (the old ✓-label check missed these).
+function findUnprocessedThreads_(props, label) {
+  const query = '(in:inbox OR in:sent) -category:promotions -category:social -category:forums newer_than:1d';
+  const allProps = props.getProperties();
+  const isFirstRun = !allProps['TRACKING_V2_STARTED'];
+  const result = [];
+  const migrated = [];
+
+  // On the first run, scan everything (up to the cap) so every ✓ thread gets migrated
+  const wantMore = () => isFirstRun || result.length < MAX_THREADS_PER_RUN;
+
+  for (let start = 0; start < MAX_THREADS_SCANNED && wantMore(); start += SEARCH_PAGE_SIZE) {
+    const page = GmailApp.search(query, start, SEARCH_PAGE_SIZE);
+    if (page.length === 0) break;
+
+    for (let i = 0; i < page.length && wantMore(); i++) {
+      const thread = page[i];
+      const lastMessageId = thread.getMessages().pop().getId();
+      const marker = allProps[MARKER_PREFIX + thread.getId()];
+
+      if (marker && marker.split('|')[0] === lastMessageId) continue; // nothing new
+
+      // One-time upgrade: threads the old version already labelled ✓ count as processed
+      if (!marker && isFirstRun && threadHasLabel_(thread, label)) {
+        migrated.push({ threadId: thread.getId(), lastMessageId: lastMessageId });
+        continue;
+      }
+
+      if (result.length < MAX_THREADS_PER_RUN) result.push(thread);
+    }
+    if (page.length < SEARCH_PAGE_SIZE) break;
+  }
+
+  if (isFirstRun) {
+    const updates = { TRACKING_V2_STARTED: new Date().toISOString() };
+    migrated.forEach(m => { updates[MARKER_PREFIX + m.threadId] = m.lastMessageId + '|' + Date.now(); });
+    props.setProperties(updates);
+    Logger.log("Upgraded tracking: " + migrated.length + " already-labelled thread(s) marked as processed.");
+  }
+
+  return result;
+}
+
+function markProcessed_(props, label, infos) {
+  if (!infos || infos.length === 0) return;
+  const updates = {};
+  infos.forEach(info => {
+    updates[MARKER_PREFIX + info.threadId] = info.lastMessageId + '|' + Date.now();
+  });
+  props.setProperties(updates);
+  label.addToThreads(infos.map(info => info.thread));
+}
+
+function threadHasLabel_(thread, label) {
+  const name = label.getName();
+  return thread.getLabels().some(l => l.getName() === name);
+}
+
+function pruneThreadMarkers_() {
+  const props = PropertiesService.getScriptProperties();
+  const all = props.getProperties();
+  const cutoff = Date.now() - MARKER_DAYS_TO_KEEP * 24 * 60 * 60 * 1000;
+  let removed = 0;
+  Object.keys(all).forEach(key => {
+    if (key.indexOf(MARKER_PREFIX) !== 0) return;
+    const savedAt = Number(all[key].split('|')[1]);
+    if (!savedAt || savedAt < cutoff) {
+      props.deleteProperty(key);
+      removed++;
+    }
+  });
+  if (removed > 0) Logger.log("Removed " + removed + " old thread marker(s).");
 }
 
 // ==========================================
@@ -167,17 +276,17 @@ function syncRecentEmailsToAppSheet() {
 function routeBatchToAI(emailBatch, apiKey) {
   const cleanKey = (apiKey || '').trim();
   if (!cleanKey) {
-    Logger.log("Error: No API key provided.");
+    Logger.log("Error: No API key. Add PRIMARY_API_KEY under Project Settings > Script Properties.");
     return { success: false, results: {} };
   }
 
   const prompt = buildExecutiveAssistantPrompt(emailBatch);
 
   if (cleanKey.indexOf("sk-ant-") === 0) {
-    Logger.log("Using Claude (claude-haiku-4-5)...");
+    Logger.log("Using Claude (" + CLAUDE_MODEL + ")...");
     return callClaudeBatch(prompt, cleanKey);
   } else {
-    Logger.log("Using Gemini (gemini-3.8-flash)...");
+    Logger.log("Using Gemini (" + GEMINI_MODEL + ")...");
     return callGeminiBatch(prompt, cleanKey);
   }
 }
@@ -186,27 +295,58 @@ function buildExecutiveAssistantPrompt(emailBatch) {
   return "You are an executive assistant for " + MY_EMAIL + ". Analyze the following array of email threads and determine for EACH thread whether there is a clear, actionable to-do task specifically for " + MY_EMAIL + ".\n\n" +
     "Rules:\n" +
     "- Inbound emails: Look for direct requests, questions needing a reply, or tasks assigned to " + MY_EMAIL + ". Ignore newsletters, receipts, promotions, and purely informational FYIs.\n" +
+    "- isBulkMail=true means the email was sent to a mailing list. It is usually a newsletter, but invoices due, bookings, account problems and client-system notifications can still need action.\n" +
     "- Outbound emails: Look for promises or commitments " + MY_EMAIL + " made to do something (e.g., 'I will send that tomorrow'). Ignore emails where " + MY_EMAIL + " is only delegating work to someone else.\n" +
-    "- Return ONLY a valid JSON array of objects with NO markdown code fences or extra text, using this exact schema:\n" +
-    '[\n' +
-    '  {\n' +
-    '    "threadId": "exact threadId from input",\n' +
-    '    "actionRequired": boolean,\n' +
-    '    "taskTitle": "Verb-first concise task title (or empty string)",\n' +
-    '    "taskNotes": "Brief context summary (or empty string)",\n' +
-    '    "dueDate": "YYYY-MM-DD based on email timestamp if a deadline is mentioned, otherwise empty string",\n' +
-    '    "priority": "High, Medium, or Low"\n' +
-    '  }\n' +
-    ']\n\n' +
+    "- Return one result for EVERY threadId in the input.\n" +
+    "- Return ONLY valid JSON with NO markdown code fences or extra text, using this exact schema:\n" +
+    '{\n' +
+    '  "results": [\n' +
+    '    {\n' +
+    '      "threadId": "exact threadId from input",\n' +
+    '      "actionRequired": boolean,\n' +
+    '      "taskTitle": "Verb-first concise task title (or empty string)",\n' +
+    '      "taskNotes": "Brief context summary (or empty string)",\n' +
+    '      "dueDate": "YYYY-MM-DD based on email timestamp if a deadline is mentioned, otherwise empty string",\n' +
+    '      "priority": "High, Medium, or Low"\n' +
+    '    }\n' +
+    '  ]\n' +
+    '}\n\n' +
     "Emails JSON:\n" + JSON.stringify(emailBatch);
 }
+
+// JSON schema for Claude structured outputs: guarantees the reply parses.
+const AI_RESULT_SCHEMA = {
+  type: "object",
+  properties: {
+    results: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          threadId: { type: "string" },
+          actionRequired: { type: "boolean" },
+          taskTitle: { type: "string" },
+          taskNotes: { type: "string" },
+          dueDate: { type: "string" },
+          priority: { type: "string", enum: ["High", "Medium", "Low"] }
+        },
+        required: ["threadId", "actionRequired", "taskTitle", "taskNotes", "dueDate", "priority"],
+        additionalProperties: false
+      }
+    }
+  },
+  required: ["results"],
+  additionalProperties: false
+};
 
 // ==========================================
 // PROVIDER 1: GEMINI
 // ==========================================
+const GEMINI_MODEL = "gemini-3.8-flash";
+
 function callGeminiBatch(prompt, cleanKey) {
   const host = "generativelanguage" + "." + "googleapis" + "." + "com";
-  const endpoint = "https://" + host + "/v1beta/models/gemini-3.8-flash:generateContent";
+  const endpoint = "https://" + host + "/v1beta/models/" + GEMINI_MODEL + ":generateContent";
   const resultsById = {};
 
   const payload = {
@@ -242,9 +382,9 @@ function callGeminiBatch(prompt, cleanKey) {
       }
 
       const json = JSON.parse(rawText);
-      const firstCandidate = json.candidates.slice(0, 1).pop();
-      const firstPart = firstCandidate.content.parts.slice(0, 1).pop();
-      return parseAiArrayResponse(firstPart.text);
+      const parts = json.candidates[0].content.parts;
+      const textPart = parts.filter(p => p.text && !p.thought).pop();
+      return parseAiArrayResponse(textPart ? textPart.text : '');
     } catch (e) {
       Logger.log("Gemini Batch Error: " + e.toString());
       return { success: false, results: resultsById };
@@ -256,14 +396,20 @@ function callGeminiBatch(prompt, cleanKey) {
 // ==========================================
 // PROVIDER 2: CLAUDE
 // ==========================================
+const CLAUDE_MODEL = "claude-haiku-5-5";
+
 function callClaudeBatch(prompt, cleanKey) {
   const host = "api" + "." + "anthropic" + "." + "com";
   const endpoint = "https://" + host + "/v1/messages";
   const resultsById = {};
 
   const payload = {
-    model: "claude-haiku-4-5-20251001",
-    max_tokens: 1500,
+    model: CLAUDE_MODEL,
+    max_tokens: 16000,  // room for 10 results plus thinking; it only bills what is used
+    output_config: {
+      effort: "low",    // simple classification; keeps cost and latency down
+      format: { type: "json_schema", schema: AI_RESULT_SCHEMA }
+    },
     messages: [{ role: "user", content: prompt }]
   };
 
@@ -288,8 +434,14 @@ function callClaudeBatch(prompt, cleanKey) {
     }
 
     const json = JSON.parse(rawText);
-    const firstBlock = json.content.slice(0, 1).pop();
-    return parseAiArrayResponse(firstBlock.text);
+    if (json.stop_reason !== "end_turn") {
+      Logger.log("Claude stopped early (" + json.stop_reason + "). Will retry next run.");
+      return { success: false, results: resultsById };
+    }
+
+    // The reply can start with a "thinking" block, so find the text block by type
+    const textBlock = json.content.filter(b => b.type === "text").pop();
+    return parseAiArrayResponse(textBlock ? textBlock.text : '');
   } catch (e) {
     Logger.log("Claude Batch Error: " + e.toString());
     return { success: false, results: resultsById };
@@ -303,26 +455,35 @@ function parseAiArrayResponse(rawResponseText) {
   const resultsById = {};
   try {
     const cleanJsonText = rawResponseText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-    const parsedArray = JSON.parse(cleanJsonText);
+    const parsed = JSON.parse(cleanJsonText);
+    const parsedArray = Array.isArray(parsed) ? parsed : (parsed && parsed.results);
 
-    if (Array.isArray(parsedArray)) {
-      parsedArray.forEach(item => {
-        if (item && item.threadId) {
-          resultsById[item.threadId] = item;
-        }
-      });
-    }
+    if (!Array.isArray(parsedArray)) throw new Error("No results array in AI reply");
+
+    parsedArray.forEach(item => {
+      if (item && item.threadId) {
+        resultsById[item.threadId] = item;
+      }
+    });
     return { success: true, results: resultsById };
   } catch (e) {
-    Logger.log("JSON Parse Error: " + e.toString() + " | Raw: " + rawResponseText.substring(0, 200));
+    Logger.log("JSON Parse Error: " + e.toString() + " | Raw: " + String(rawResponseText).substring(0, 200));
     return { success: false, results: resultsById };
   }
+}
+
+function getSecret_(name) {
+  return (PropertiesService.getScriptProperties().getProperty(name) || '').trim();
+}
+
+function isFromMe_(fromHeader) {
+  return String(fromHeader).toLowerCase().indexOf(String(MY_EMAIL).toLowerCase()) !== -1;
 }
 
 function bulkAppendRows(sheet, rows) {
   if (!sheet || !rows || rows.length === 0) return;
   const startRow = sheet.getLastRow() + 1;
-  sheet.getRange(startRow, 1, rows.length, rows.slice(0, 1).pop().length).setValues(rows);
+  sheet.getRange(startRow, 1, rows.length, rows[0].length).setValues(rows);
 }
 
 function createGoogleTask(title, notes, dueDate) {
@@ -366,6 +527,9 @@ function cleanupOldSheetLogs() {
     tasksSheet.deleteRows(2, excessRows);
   }
 
+  // 3. Forget processed-thread markers older than a week
+  pruneThreadMarkers_();
+
   props.setProperty('LAST_CLEANUP_DATE', todayStr);
   Logger.log("Daily log cleanup completed (kept last " + DAYS_TO_KEEP + " days).");
 }
@@ -385,5 +549,3 @@ function pruneSheetByDateColumn(sheet, dateColIndex, cutoffMs) {
     sheet.getRange(1, 1, updatedData.length, header.length).setValues(updatedData);
   }
 }
-
-
