@@ -31,7 +31,14 @@ const LABEL_CLEANUP_EVERY_MINUTES = 15;
 const ATTACHMENTS_FOLDER_NAME = 'SparkDo Mail Attachments'; // in My Drive, with YYYY-MM subfolders
 const MIN_IMAGE_BYTES = 30 * 1024;      // smaller images are treated as logos / signature icons
 const SKIP_ATTACHMENT_TYPES = /\.(ics|vcf|p7s|asc|sig)$/i;  // calendar invites, vCards, signatures
-const SKIP_ATTACHMENT_NAMES = /^(image\d{3}|logo|signature|banner|icon|facebook|linkedin|twitter|instagram|outlook)/i;
+// Follow-up nudges (Stage 4)
+const FOLLOWUPS_SHEET_NAME = 'Follow-Ups';       // created automatically
+const FOLLOWUP_BUSINESS_DAYS = 3;
+const FOLLOWUP_CHECK_EVERY_MINUTES = 60;
+const FOLLOWUP_HEADERS = ['Thread ID', 'Sent At', 'To', 'Name', 'Subject', 'What Was Asked',
+                          'Nudge On', 'Status', 'Task ID', 'Email Link'];
+
+const SKIP_ATTACHMENT_NAMES =/^(image\d{3}|logo|signature|banner|icon|facebook|linkedin|twitter|instagram|outlook)/i;
 
 // ==========================================
 // MAIN FUNCTION
@@ -46,6 +53,7 @@ function syncRecentEmailsToAppSheet() {
 
   try {
     runSync_();
+    checkFollowUps_();
     removeLabelsFromCompletedTasks_();
     cleanupOldSheetLogs();
   } finally {
@@ -156,6 +164,7 @@ function runSync_() {
   const processedThreads = [...autoIgnoredThreads];
   const actionThreads = [];
   const newsletterThreads = [];
+  const followUpRows = [];
 
   Object.keys(threadMap).forEach(threadId => {
     const info = threadMap[threadId];
@@ -187,6 +196,10 @@ function runSync_() {
     ]);
 
     if (isSafeNewsletter) newsletterThreads.push(info.thread);
+
+    if (info.direction === 'Outbound' && aiResult.awaitingReply === true) {
+      followUpRows.push(buildFollowUpRow_(info, aiResult));
+    }
 
     if (hasTask) {
       const emailLink = gmailThreadLink_(info.threadId);
@@ -225,6 +238,7 @@ function runSync_() {
   const tasksSheet = ss.getSheetByName(TASKS_SHEET_NAME);
   ensureHeaders_(tasksSheet, TASKS_EXTRA_HEADERS);
   bulkAppendRows(tasksSheet, taskLogRows);
+  recordFollowUps_(ss, followUpRows);
 
   // 4. Remember which message each thread was processed up to, and apply the ✓ label
   markProcessed_(props, label, processedThreads);
@@ -424,6 +438,121 @@ function pruneThreadMarkers_() {
 }
 
 // ==========================================
+// FOLLOW-UP NUDGES (STAGE 4)
+// ==========================================
+// When you send an email asking someone for something, it's logged in 'Follow-Ups'.
+// If nobody else has replied in the thread after 3 business days, a
+// "Follow up with [Name]" task is created (with the red "!" label on the thread).
+function buildFollowUpRow_(info, aiResult) {
+  const sentAt = new Date(info.timestamp);
+  const name = aiResult.awaitingFrom || extractEmail_(info.recipient) || info.recipient;
+  return [
+    info.threadId,
+    sentAt,
+    info.recipient,
+    name,
+    info.subject,
+    aiResult.requestSummary || '',
+    addBusinessDays_(sentAt, FOLLOWUP_BUSINESS_DAYS),
+    'Waiting',
+    '',
+    gmailThreadLink_(info.threadId)
+  ];
+}
+
+function getFollowUpsSheet_(ss) {
+  let sheet = ss.getSheetByName(FOLLOWUPS_SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(FOLLOWUPS_SHEET_NAME);
+    sheet.getRange(1, 1, 1, FOLLOWUP_HEADERS.length).setValues([FOLLOWUP_HEADERS]).setFontWeight('bold');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function recordFollowUps_(ss, rows) {
+  if (rows.length === 0) return;
+  const sheet = getFollowUpsSheet_(ss);
+
+  // A newer request in the same thread replaces any older one still waiting
+  const newThreadIds = rows.map(r => r[0]);
+  if (sheet.getLastRow() > 1) {
+    const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 8).getValues();
+    data.forEach((r, i) => {
+      if (r[7] === 'Waiting' && newThreadIds.indexOf(String(r[0])) !== -1) {
+        sheet.getRange(i + 2, 8).setValue('Superseded');
+      }
+    });
+  }
+  bulkAppendRows(sheet, rows);
+  Logger.log("Logged " + rows.length + " follow-up(s) to watch.");
+}
+
+function checkFollowUps_() {
+  const props = PropertiesService.getScriptProperties();
+  const lastRun = Number(props.getProperty('LAST_FOLLOWUP_CHECK') || 0);
+  if (Date.now() - lastRun < FOLLOWUP_CHECK_EVERY_MINUTES * 60 * 1000) return;
+  props.setProperty('LAST_FOLLOWUP_CHECK', String(Date.now()));
+
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const sheet = ss.getSheetByName(FOLLOWUPS_SHEET_NAME);
+  if (!sheet || sheet.getLastRow() < 2) return;
+
+  const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, FOLLOWUP_HEADERS.length).getValues();
+  const now = new Date();
+  const nudgedThreads = [];
+  const taskLogRows = [];
+
+  data.forEach((r, i) => {
+    if (r[7] !== 'Waiting') return;
+    const threadId = String(r[0]);
+    const sentAt = new Date(r[1]);
+    const rowNum = i + 2;
+
+    let thread;
+    try { thread = GmailApp.getThreadById(threadId); } catch (e) { thread = null; }
+    if (!thread) { sheet.getRange(rowNum, 8).setValue('Thread Gone'); return; }
+
+    const gotReply = thread.getMessages().some(m => m.getDate() > sentAt && !isFromMe_(m.getFrom()));
+    if (gotReply) { sheet.getRange(rowNum, 8).setValue('Replied'); return; }
+
+    if (now < new Date(r[6])) return; // not due yet
+
+    const title = 'Follow up with ' + r[3];
+    const notes = 'No reply to "' + r[4] + '" (sent ' +
+      Utilities.formatDate(sentAt, Session.getScriptTimeZone(), 'EEE d MMM') + ').' +
+      (r[5] ? '\nYou asked: ' + r[5] : '');
+    const taskId = createGoogleTask(title, notes, '', r[9]);
+    sheet.getRange(rowNum, 8, 1, 2).setValues([['Nudged', taskId]]);
+
+    if (taskId) {
+      nudgedThreads.push(thread);
+      // Also log it in 'Extracted Tasks' so the "!" is removed when the task is done
+      taskLogRows.push([Utilities.getUuid(), threadId, title, notes, '', 'Medium', true, taskId, r[9], '']);
+    }
+  });
+
+  if (taskLogRows.length > 0) {
+    const tasksSheet = ss.getSheetByName(TASKS_SHEET_NAME);
+    ensureHeaders_(tasksSheet, TASKS_EXTRA_HEADERS);
+    bulkAppendRows(tasksSheet, taskLogRows);
+    applyActionLabel_(nudgedThreads);
+    Logger.log("Created " + taskLogRows.length + " follow-up nudge task(s).");
+  }
+}
+
+function addBusinessDays_(date, days) {
+  const d = new Date(date.getTime());
+  let added = 0;
+  while (added < days) {
+    d.setDate(d.getDate() + 1);
+    const dow = d.getDay(); // 0 = Sun, 6 = Sat
+    if (dow !== 0 && dow !== 6) added++;
+  }
+  return d;
+}
+
+// ==========================================
 // ATTACHMENT EXTRACTION (STAGE 3)
 // ==========================================
 // Saves real attachments from messages that arrived since the thread was last processed
@@ -515,6 +644,7 @@ function buildExecutiveAssistantPrompt(emailBatch) {
     "- isBulkMail=true means the email was sent to a mailing list. It is usually a newsletter, but invoices due, bookings, account problems and client-system notifications can still need action.\n" +
     "- Outbound emails: Look for promises or commitments " + MY_EMAIL + " made to do something (e.g., 'I will send that tomorrow'). Ignore emails where " + MY_EMAIL + " is only delegating work to someone else.\n" +
     "- isNewsletter: true ONLY for newsletters, marketing, promotions or content digests with nothing personal or transactional. Receipts, invoices, bills, bookings, shipping, security/account alerts, and anything from a real person are NOT newsletters.\n" +
+    "- awaitingReply: true ONLY for Outbound emails where " + MY_EMAIL + " asks someone else for something (information, a document, a decision, an answer, a quote) and is waiting on them. Not for thank-yous, FYIs or emails that close a conversation. Then set awaitingFrom to the person's first name (or email if no name) and requestSummary to a short description of what was asked; otherwise use empty strings.\n" +
     "- Return one result for EVERY threadId in the input.\n" +
     "- Return ONLY valid JSON with NO markdown code fences or extra text, using this exact schema:\n" +
     '{\n' +
@@ -526,7 +656,10 @@ function buildExecutiveAssistantPrompt(emailBatch) {
     '      "taskNotes": "Brief context summary (or empty string)",\n' +
     '      "dueDate": "YYYY-MM-DD based on email timestamp if a deadline is mentioned, otherwise empty string",\n' +
     '      "priority": "High, Medium, or Low",\n' +
-    '      "isNewsletter": boolean\n' +
+    '      "isNewsletter": boolean,\n' +
+    '      "awaitingReply": boolean,\n' +
+    '      "awaitingFrom": "First name of the person asked (or empty string)",\n' +
+    '      "requestSummary": "What was asked for (or empty string)"\n' +
     '    }\n' +
     '  ]\n' +
     '}\n\n' +
@@ -548,9 +681,13 @@ const AI_RESULT_SCHEMA = {
           taskNotes: { type: "string" },
           dueDate: { type: "string" },
           priority: { type: "string", enum: ["High", "Medium", "Low"] },
-          isNewsletter: { type: "boolean" }
+          isNewsletter: { type: "boolean" },
+          awaitingReply: { type: "boolean" },
+          awaitingFrom: { type: "string" },
+          requestSummary: { type: "string" }
         },
-        required: ["threadId", "actionRequired", "taskTitle", "taskNotes", "dueDate", "priority", "isNewsletter"],
+        required: ["threadId", "actionRequired", "taskTitle", "taskNotes", "dueDate", "priority",
+                   "isNewsletter", "awaitingReply", "awaitingFrom", "requestSummary"],
         additionalProperties: false
       }
     }
