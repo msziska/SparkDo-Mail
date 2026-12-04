@@ -1,20 +1,88 @@
-# SparkDo-Mail
+# SparkDo Mail
 
-Google Apps Script project. Code lives here and is tracked with git
-(GitHub: msziska). clasp syncs it with Google.
+AI email assistant for Gmail, built in Google Apps Script. It reads new mail,
+logs it to a Google Sheet, and turns anything actionable into Google Tasks.
 
-All commands below start from a **freshly opened PowerShell window**.
+Runs as the **Task Sync** Apps Script project, attached to the log Sheet.
+The code lives in `Code.js`; changes are tracked with git (GitHub: msziska) and
+uploaded to Google with [clasp](https://github.com/google/clasp).
 
-## Open the project and edit the code
+## Features
+
+| Feature | What it does |
+|---|---|
+| Task extraction | Claude or Gemini reads new threads and creates Google Tasks for real to-dos |
+| Email link | Every task's notes end with a link back to the email |
+| Red "!" label | Threads with an open task get a red `!` label; it's removed once all their tasks are completed |
+| Newsletter archiving | Safe newsletters are labelled `Newsletters` and archived (only mailing-list mail the AI calls a newsletter, with no task, from a sender you've never emailed) |
+| Attachments | Real attachments from received mail are saved to Drive `SparkDo Mail Attachments/YYYY-MM`; links go in the task, or a "Review attachments" task is created |
+| Follow-up nudges | When you ask someone for something and nobody replies within 3 business days, a "Follow up with [Name]" task is created |
+| Morning digest | ~7:30 AM email: new high-priority tasks, overdue, due today, waiting on replies |
+| Learns from corrections | Your corrections in the Sheet (and task renames) are fed back to the AI as examples |
+| Meeting prep | When a meeting is confirmed, a "Prep for…" task with an AI summary of past emails and shared files |
+
+## Sheets (in the log spreadsheet)
+
+| Sheet | Contents |
+|---|---|
+| Emails Log | Every processed thread. Columns J–L are for corrections |
+| Extracted Tasks | Every task created. Columns L–O are for corrections |
+| Follow-Ups | Requests you're waiting on (created automatically) |
+| AI Corrections | What the AI has learned (created automatically). Delete a row to make it forget |
+
+## First-time setup in Google
+
+In the Task Sync editor (open the Sheet, then Extensions > Apps Script):
+
+1. **Project Settings > Script Properties**: add `PRIMARY_API_KEY` (a Claude
+   `sk-ant-...` or Gemini key). Optional: `BACKUP_API_KEY`.
+2. **Run `syncRecentEmailsToAppSheet` once** and approve the permissions
+   (Gmail, Sheets, Tasks, Drive, Calendar).
+3. **Run `setupMorningDigestTrigger` once** to schedule the morning email.
+4. Make sure there's a time-driven trigger running `syncRecentEmailsToAppSheet`
+   (Triggers, the clock icon, e.g. every 5 minutes).
+5. Optional: if a `!` label already existed, run `fixActionLabelColor` once.
+
+API keys are never stored in the code (this repo is public).
+
+## Correcting the AI
+
+- **Bad task**, in *Extracted Tasks*: fill in Correct Title (L), Correct
+  Priority (M), Should Be Task? Y/N (N), or Correction Note (O).
+- **Missed task**, in *Emails Log*: put `Y` in Should Be Task? (J), plus
+  optionally Correct Title (K) and Correct Priority (L).
+- **Rename the task in Google Tasks**: picked up automatically within an hour.
+
+## Settings
+
+The `const` values at the top of `Code.js`: labels, `ARCHIVE_NEWSLETTERS`,
+follow-up days, digest time, attachment filters, number of AI examples, etc.
+
+---
+
+## Working on the code (PowerShell)
+
+All commands start from a **freshly opened PowerShell window**.
+
+### Edit
 
 ```powershell
 cd C:\Users\info\code\SparkDo-Mail
 notepad Code.js
 ```
 
-Paste or edit, then save and close Notepad.
+### Upload to Google
 
-## Save your changes to GitHub
+```powershell
+cd C:\Users\info\code\SparkDo-Mail
+clasp push --force
+```
+
+`--force` also uploads `appsscript.json` (the enabled services).
+`clasp pull` downloads edits made in the online editor. **Careful:** it
+overwrites local files, so commit first.
+
+### Save changes to GitHub
 
 ```powershell
 cd C:\Users\info\code\SparkDo-Mail
@@ -24,33 +92,13 @@ git commit -m "Describe what changed"
 git push
 ```
 
-`git status` lists the files you changed. `git log --oneline` shows past saves.
-
-## One-time Google setup (once per computer)
+### One-time clasp setup (per computer)
 
 ```powershell
 npm install -g @google/clasp
 clasp login
 ```
 
-Also turn on "Google Apps Script API" at https://script.google.com/home/usersettings
-
-## Link this folder to Google (once per project)
-
-Existing script (find its Script ID in the Apps Script editor under Project Settings):
-
-```powershell
-cd C:\Users\info\code\SparkDo-Mail
-clasp clone <SCRIPT_ID> --rootDir .
-```
-
-Or create a new one: `clasp create --type standalone --title "SparkDo-Mail" --rootDir .`
-
-## Sync with Google
-
-```powershell
-cd C:\Users\info\code\SparkDo-Mail
-clasp push          # send local code to Google
-clasp pull          # fetch edits made in the online editor
-clasp open-script   # open it in the browser
-```
+Then turn on **Google Apps Script API** at
+https://script.google.com/home/usersettings while signed in to the **same Google
+account** you used for `clasp login`. Allow a few minutes for it to take effect.
