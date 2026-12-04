@@ -3,9 +3,10 @@
 // ==========================================
 // API keys are NOT stored in this file (the GitHub repo is public).
 // Add them in the Apps Script editor: Project Settings (gear icon) > Script Properties
+//   SPREADSHEET_ID   = the ID from your log Sheet's URL (between /d/ and /edit)
 //   PRIMARY_API_KEY  = a Gemini key (AQ... / AIza...) OR a Claude key (sk-ant-...)
 //   BACKUP_API_KEY   = optional second key for automatic failover
-const SPREADSHEET_ID = SpreadsheetApp.getActiveSpreadsheet().getId();
+const SPREADSHEET_ID = getSecret_('SPREADSHEET_ID') || activeSpreadsheetId_();
 const PRIMARY_API_KEY = getSecret_('PRIMARY_API_KEY');
 const BACKUP_API_KEY = getSecret_('BACKUP_API_KEY');
 
@@ -18,6 +19,13 @@ const MAX_THREADS_SCANNED = 200;    // safety cap on how far back each run looks
 const MARKER_PREFIX = 'T_';         // Script Property key prefix: T_<threadId> = <lastMessageId>|<epochMs>
 const MARKER_DAYS_TO_KEEP = 7;
 const MY_EMAIL = Session.getActiveUser().getEmail();
+
+// Smart labelling & archiving (Stage 2)
+const ACTION_LABEL_NAME = '!';                // shown on threads that have an open task
+const ACTION_LABEL_COLOR = { backgroundColor: '#cc3a21', textColor: '#ffffff' }; // white on red (Gmail palette)
+const NEWSLETTER_LABEL_NAME = 'Newsletters';  // archived newsletters stay findable here
+const ARCHIVE_NEWSLETTERS = true;             // set to false to only label newsletters, never archive
+const LABEL_CLEANUP_EVERY_MINUTES = 15;
 
 // ==========================================
 // MAIN FUNCTION
@@ -32,6 +40,8 @@ function syncRecentEmailsToAppSheet() {
 
   try {
     runSync_();
+    removeLabelsFromCompletedTasks_();
+    cleanupOldSheetLogs();
   } finally {
     lock.releaseLock();
   }
@@ -49,7 +59,6 @@ function runSync_() {
 
   if (threads.length === 0) {
     Logger.log("No new unprocessed emails found.");
-    cleanupOldSheetLogs();
     return;
   }
 
@@ -89,7 +98,8 @@ function runSync_() {
       recipient: recipient,
       subject: subject,
       body: compactBody,
-      timestamp: timestamp
+      timestamp: timestamp,
+      isBulk: isBulk
     };
 
     if (isNoReply && direction === 'Inbound') {
@@ -136,6 +146,8 @@ function runSync_() {
   const emailLogRows = [...autoIgnoredRows];
   const taskLogRows = [];
   const processedThreads = [...autoIgnoredThreads];
+  const actionThreads = [];
+  const newsletterThreads = [];
 
   Object.keys(threadMap).forEach(threadId => {
     const info = threadMap[threadId];
@@ -148,6 +160,11 @@ function runSync_() {
     }
 
     const hasTask = Boolean(aiResult.actionRequired === true && aiResult.taskTitle);
+    const isSafeNewsletter = !hasTask && isSafeToArchiveAsNewsletter_(info, aiResult);
+
+    let status = "Ignored";
+    if (hasTask) status = "Task Created";
+    else if (isSafeNewsletter) status = ARCHIVE_NEWSLETTERS ? "Newsletter Archived" : "Newsletter Labelled";
 
     emailLogRows.push([
       info.threadId,
@@ -158,8 +175,10 @@ function runSync_() {
       info.body.substring(0, 2000),
       info.timestamp,
       hasTask,
-      hasTask ? "Task Created" : "Ignored"
+      status
     ]);
+
+    if (isSafeNewsletter) newsletterThreads.push(info.thread);
 
     if (hasTask) {
       const emailLink = gmailThreadLink_(info.threadId);
@@ -177,10 +196,16 @@ function runSync_() {
         taskId,
         emailLink
       ]);
+
+      if (taskId) actionThreads.push(info.thread);
     }
 
     processedThreads.push(info);
   });
+
+  // Red "!" on threads with a new task; label + archive safe newsletters
+  applyActionLabel_(actionThreads);
+  labelAndArchiveNewsletters_(newsletterThreads);
 
   // 3. Bulk write all rows to Google Sheets
   bulkAppendRows(ss.getSheetByName(EMAILS_SHEET_NAME), emailLogRows);
@@ -193,8 +218,118 @@ function runSync_() {
 
   const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(2);
   Logger.log("Done! Processed " + processedThreads.length + " threads (" + emailsToAnalyze.length + " sent to AI) in " + elapsedSec + "s.");
+}
 
-  cleanupOldSheetLogs();
+// ==========================================
+// SMART LABELING & ARCHIVING (STAGE 2)
+// ==========================================
+// Creates the "!" label in red (or fixes its colour) using the Gmail advanced service.
+function getActionLabel_() {
+  let label = GmailApp.getUserLabelByName(ACTION_LABEL_NAME);
+  if (label) return label;
+
+  Gmail.Users.Labels.create({
+    name: ACTION_LABEL_NAME,
+    labelListVisibility: 'labelShow',
+    messageListVisibility: 'show',
+    color: ACTION_LABEL_COLOR
+  }, 'me');
+  return GmailApp.getUserLabelByName(ACTION_LABEL_NAME);
+}
+
+// Run once by hand if the "!" label already existed and isn't red yet
+function fixActionLabelColor() {
+  const existing = Gmail.Users.Labels.list('me').labels.filter(l => l.name === ACTION_LABEL_NAME).pop();
+  if (!existing) { getActionLabel_(); return; }
+  Gmail.Users.Labels.patch({ color: ACTION_LABEL_COLOR }, 'me', existing.id);
+  Logger.log("'" + ACTION_LABEL_NAME + "' label colour set.");
+}
+
+function applyActionLabel_(threads) {
+  if (threads.length === 0) return;
+  getActionLabel_().addToThreads(threads);
+}
+
+// Archives only when ALL of these are true, so important mail is never hidden:
+//  - it was received (not sent by you) and has no task
+//  - it's mailing-list mail (List-Unsubscribe header)
+//  - the AI classed it as a newsletter / marketing
+//  - you have never emailed that sender
+function isSafeToArchiveAsNewsletter_(info, aiResult) {
+  if (info.direction !== 'Inbound' || !info.isBulk || aiResult.isNewsletter !== true) return false;
+  const senderEmail = extractEmail_(info.sender);
+  if (!senderEmail) return false;
+  return !hasEmailedAddress_(senderEmail);
+}
+
+function labelAndArchiveNewsletters_(threads) {
+  if (threads.length === 0) return;
+  let label = GmailApp.getUserLabelByName(NEWSLETTER_LABEL_NAME);
+  if (!label) label = GmailApp.createLabel(NEWSLETTER_LABEL_NAME);
+  label.addToThreads(threads);
+  if (ARCHIVE_NEWSLETTERS) GmailApp.moveThreadsToArchive(threads);
+  Logger.log((ARCHIVE_NEWSLETTERS ? "Archived " : "Labelled ") + threads.length + " newsletter(s).");
+}
+
+function hasEmailedAddress_(email) {
+  const q = 'in:sent (to:' + email + ' OR cc:' + email + ' OR bcc:' + email + ')';
+  return GmailApp.search(q, 0, 1).length > 0;
+}
+
+function extractEmail_(fromHeader) {
+  const match = String(fromHeader).match(/<([^>]+)>/);
+  const email = (match ? match[1] : String(fromHeader)).trim().toLowerCase();
+  return /^[^\s@]+@[^\s@]+$/.test(email) ? email : '';
+}
+
+// Removes "!" from a thread once every task created from it is completed (or deleted).
+// Runs at most every LABEL_CLEANUP_EVERY_MINUTES.
+function removeLabelsFromCompletedTasks_() {
+  const props = PropertiesService.getScriptProperties();
+  const lastRun = Number(props.getProperty('LAST_LABEL_CLEANUP') || 0);
+  if (Date.now() - lastRun < LABEL_CLEANUP_EVERY_MINUTES * 60 * 1000) return;
+
+  const actionLabel = GmailApp.getUserLabelByName(ACTION_LABEL_NAME);
+  if (!actionLabel) {
+    props.setProperty('LAST_LABEL_CLEANUP', String(Date.now()));
+    return;
+  }
+
+  // Which threads have which tasks (Extracted Tasks: B = Thread ID, H = Task ID)
+  const sheet = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(TASKS_SHEET_NAME);
+  if (!sheet || sheet.getLastRow() < 2) return;
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 8).getValues();
+  const tasksByThread = {};
+  rows.forEach(r => {
+    const threadId = String(r[1]), taskId = String(r[7] || '');
+    if (!taskId) return;
+    (tasksByThread[threadId] = tasksByThread[threadId] || []).push(taskId);
+  });
+
+  // Look at threads currently carrying "!"
+  const labelled = actionLabel.getThreads(0, 100);
+  let removed = 0;
+  labelled.forEach(thread => {
+    const taskIds = tasksByThread[thread.getId()];
+    if (!taskIds) return; // label added by hand, or older than the log; leave it alone
+    if (taskIds.every(isTaskDone_)) {
+      actionLabel.removeFromThread(thread);
+      removed++;
+    }
+  });
+
+  props.setProperty('LAST_LABEL_CLEANUP', String(Date.now()));
+  if (removed > 0) Logger.log("Removed '" + ACTION_LABEL_NAME + "' from " + removed + " thread(s) with completed tasks.");
+}
+
+function isTaskDone_(taskId) {
+  try {
+    const task = Tasks.Tasks.get('@default', taskId);
+    return task.status === 'completed' || task.deleted === true;
+  } catch (e) {
+    // Task no longer exists (deleted and purged)
+    return /not found|404/i.test(String(e));
+  }
 }
 
 // ==========================================
@@ -302,6 +437,7 @@ function buildExecutiveAssistantPrompt(emailBatch) {
     "- Inbound emails: Look for direct requests, questions needing a reply, or tasks assigned to " + MY_EMAIL + ". Ignore newsletters, receipts, promotions, and purely informational FYIs.\n" +
     "- isBulkMail=true means the email was sent to a mailing list. It is usually a newsletter, but invoices due, bookings, account problems and client-system notifications can still need action.\n" +
     "- Outbound emails: Look for promises or commitments " + MY_EMAIL + " made to do something (e.g., 'I will send that tomorrow'). Ignore emails where " + MY_EMAIL + " is only delegating work to someone else.\n" +
+    "- isNewsletter: true ONLY for newsletters, marketing, promotions or content digests with nothing personal or transactional. Receipts, invoices, bills, bookings, shipping, security/account alerts, and anything from a real person are NOT newsletters.\n" +
     "- Return one result for EVERY threadId in the input.\n" +
     "- Return ONLY valid JSON with NO markdown code fences or extra text, using this exact schema:\n" +
     '{\n' +
@@ -312,7 +448,8 @@ function buildExecutiveAssistantPrompt(emailBatch) {
     '      "taskTitle": "Verb-first concise task title (or empty string)",\n' +
     '      "taskNotes": "Brief context summary (or empty string)",\n' +
     '      "dueDate": "YYYY-MM-DD based on email timestamp if a deadline is mentioned, otherwise empty string",\n' +
-    '      "priority": "High, Medium, or Low"\n' +
+    '      "priority": "High, Medium, or Low",\n' +
+    '      "isNewsletter": boolean\n' +
     '    }\n' +
     '  ]\n' +
     '}\n\n' +
@@ -333,9 +470,10 @@ const AI_RESULT_SCHEMA = {
           taskTitle: { type: "string" },
           taskNotes: { type: "string" },
           dueDate: { type: "string" },
-          priority: { type: "string", enum: ["High", "Medium", "Low"] }
+          priority: { type: "string", enum: ["High", "Medium", "Low"] },
+          isNewsletter: { type: "boolean" }
         },
-        required: ["threadId", "actionRequired", "taskTitle", "taskNotes", "dueDate", "priority"],
+        required: ["threadId", "actionRequired", "taskTitle", "taskNotes", "dueDate", "priority", "isNewsletter"],
         additionalProperties: false
       }
     }
@@ -479,6 +617,13 @@ function parseAiArrayResponse(rawResponseText) {
 
 function getSecret_(name) {
   return (PropertiesService.getScriptProperties().getProperty(name) || '').trim();
+}
+
+// Fallback for when the script is attached to the Sheet itself
+function activeSpreadsheetId_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) throw new Error("Add SPREADSHEET_ID under Project Settings > Script Properties.");
+  return ss.getId();
 }
 
 function isFromMe_(fromHeader) {
