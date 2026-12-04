@@ -150,9 +150,26 @@ function runSync_() {
   }
 
   const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const tasksSheet = ss.getSheetByName(TASKS_SHEET_NAME);
+  const taskLogRows = [];
+  const actionThreads = [];
+
+  // No-reply senders (receipts, invoices, statements) skip the AI, but their
+  // attachments are still saved, with a "Review attachments" task
+  autoIgnoredThreads.forEach((info, i) => {
+    const taskRow = createAttachmentsTask_(info);
+    if (!taskRow) return;
+    autoIgnoredRows[i][7] = true;
+    autoIgnoredRows[i][8] = "Attachments Saved";
+    taskLogRows.push(taskRow);
+    actionThreads.push(info.thread);
+  });
 
   if (!aiResponse.success) {
     bulkAppendRows(ss.getSheetByName(EMAILS_SHEET_NAME), autoIgnoredRows);
+    ensureHeaders_(tasksSheet, TASKS_EXTRA_HEADERS);
+    bulkAppendRows(tasksSheet, taskLogRows);
+    applyActionLabel_(actionThreads);
     markProcessed_(props, label, autoIgnoredThreads);
     Logger.log("AI temporarily unavailable. Left " + emailsToAnalyze.length + " email(s) to retry on next run.");
     return;
@@ -160,9 +177,7 @@ function runSync_() {
 
   // 2. Prepare bulk rows for Google Sheets & create Google Tasks
   const emailLogRows = [...autoIgnoredRows];
-  const taskLogRows = [];
   const processedThreads = [...autoIgnoredThreads];
-  const actionThreads = [];
   const newsletterThreads = [];
   const followUpRows = [];
 
@@ -179,8 +194,19 @@ function runSync_() {
     const hasTask = Boolean(aiResult.actionRequired === true && aiResult.taskTitle);
     const isSafeNewsletter = !hasTask && isSafeToArchiveAsNewsletter_(info, aiResult);
 
+    // Received mail with no task (and not a newsletter): still save its attachments
+    let attachmentsTaskRow = null;
+    if (!hasTask && !isSafeNewsletter && info.direction === 'Inbound') {
+      attachmentsTaskRow = createAttachmentsTask_(info);
+      if (attachmentsTaskRow) {
+        taskLogRows.push(attachmentsTaskRow);
+        actionThreads.push(info.thread);
+      }
+    }
+
     let status = "Ignored";
     if (hasTask) status = "Task Created";
+    else if (attachmentsTaskRow) status = "Attachments Saved";
     else if (isSafeNewsletter) status = ARCHIVE_NEWSLETTERS ? "Newsletter Archived" : "Newsletter Labelled";
 
     emailLogRows.push([
@@ -191,7 +217,7 @@ function runSync_() {
       info.subject,
       info.body.substring(0, 2000),
       info.timestamp,
-      hasTask,
+      hasTask || Boolean(attachmentsTaskRow),
       status
     ]);
 
@@ -235,7 +261,6 @@ function runSync_() {
 
   // 3. Bulk write all rows to Google Sheets
   bulkAppendRows(ss.getSheetByName(EMAILS_SHEET_NAME), emailLogRows);
-  const tasksSheet = ss.getSheetByName(TASKS_SHEET_NAME);
   ensureHeaders_(tasksSheet, TASKS_EXTRA_HEADERS);
   bulkAppendRows(tasksSheet, taskLogRows);
   recordFollowUps_(ss, followUpRows);
@@ -587,6 +612,33 @@ function saveNewAttachments_(info) {
     Logger.log("Attachment save error: " + e.toString());
   }
   return saved;
+}
+
+// For received emails that have attachments but no other task.
+// Saves the files and creates "Review attachments from [Name]". Returns the task-log row, or null.
+function createAttachmentsTask_(info) {
+  const savedFiles = saveNewAttachments_(info);
+  if (savedFiles.length === 0) return null;
+
+  const fromName = senderName_(info.sender);
+  const title = 'Review attachment' + (savedFiles.length > 1 ? 's' : '') + ' from ' + fromName +
+                ': ' + savedFiles.map(f => f.name).join(', ').substring(0, 80);
+  const notes = 'Subject: ' + info.subject + '\n\n📎 Attachments:\n' +
+                savedFiles.map(f => '• ' + f.name + ': ' + f.url).join('\n');
+  const emailLink = gmailThreadLink_(info.threadId);
+  const taskId = createGoogleTask(title, notes, '', emailLink);
+  if (!taskId) return null;
+
+  Logger.log("Attachments task created: " + title);
+  return [Utilities.getUuid(), info.threadId, title, notes, '', 'Low', true, taskId, emailLink,
+          savedFiles.map(f => f.url).join('\n')];
+}
+
+// "Jane Smith <jane@x.com>" -> "Jane Smith"; bare address -> address
+function senderName_(fromHeader) {
+  const s = String(fromHeader);
+  const name = s.replace(/<[^>]*>/, '').replace(/"/g, '').trim();
+  return name || extractEmail_(s) || s;
 }
 
 function isRealAttachment_(att) {
