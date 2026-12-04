@@ -31,6 +31,8 @@ const LABEL_CLEANUP_EVERY_MINUTES = 15;
 const ATTACHMENTS_FOLDER_NAME = 'SparkDo Mail Attachments'; // in My Drive, with YYYY-MM subfolders
 const MIN_IMAGE_BYTES = 30 * 1024;      // smaller images are treated as logos / signature icons
 const SKIP_ATTACHMENT_TYPES = /\.(ics|vcf|p7s|asc|sig)$/i;  // calendar invites, vCards, signatures
+const SKIP_ATTACHMENT_NAMES = /^(image\d{3}|logo|signature|banner|icon|facebook|linkedin|twitter|instagram|outlook)/i;
+
 // Follow-up nudges (Stage 4)
 const FOLLOWUPS_SHEET_NAME = 'Follow-Ups';       // created automatically
 const FOLLOWUP_BUSINESS_DAYS = 3;
@@ -38,7 +40,10 @@ const FOLLOWUP_CHECK_EVERY_MINUTES = 60;
 const FOLLOWUP_HEADERS = ['Thread ID', 'Sent At', 'To', 'Name', 'Subject', 'What Was Asked',
                           'Nudge On', 'Status', 'Task ID', 'Email Link'];
 
-const SKIP_ATTACHMENT_NAMES =/^(image\d{3}|logo|signature|banner|icon|facebook|linkedin|twitter|instagram|outlook)/i;
+// Daily morning digest (Stage 5)
+const DIGEST_SUBJECT = 'SparkDo Morning Digest';  // these emails are ignored by the sync
+const DIGEST_HOUR = 7;                            // 7:30 AM in the script's time zone
+const DIGEST_MINUTE = 30;
 
 // ==========================================
 // MAIN FUNCTION
@@ -246,7 +251,8 @@ function runSync_() {
         Boolean(taskId),
         taskId,
         emailLink,
-        savedFiles.map(f => f.url).join('\n')
+        savedFiles.map(f => f.url).join('\n'),
+        new Date()
       ]);
 
       if (taskId) actionThreads.push(info.thread);
@@ -390,7 +396,8 @@ function isTaskDone_(taskId) {
 // A thread is "processed" up to a specific message. When someone replies, the thread
 // has a new last message, so it is picked up again (the old ✓-label check missed these).
 function findUnprocessedThreads_(props, label) {
-  const query = '(in:inbox OR in:sent) -category:promotions -category:social -category:forums newer_than:1d';
+  const query = '(in:inbox OR in:sent) -category:promotions -category:social -category:forums ' +
+                '-subject:"' + DIGEST_SUBJECT + '" newer_than:1d';
   const allProps = props.getProperties();
   const isFirstRun = !allProps['TRACKING_V2_STARTED'];
   const result = [];
@@ -553,7 +560,7 @@ function checkFollowUps_() {
     if (taskId) {
       nudgedThreads.push(thread);
       // Also log it in 'Extracted Tasks' so the "!" is removed when the task is done
-      taskLogRows.push([Utilities.getUuid(), threadId, title, notes, '', 'Medium', true, taskId, r[9], '']);
+      taskLogRows.push([Utilities.getUuid(), threadId, title, notes, '', 'Medium', true, taskId, r[9], '', new Date()]);
     }
   });
 
@@ -575,6 +582,128 @@ function addBusinessDays_(date, days) {
     if (dow !== 0 && dow !== 6) added++;
   }
   return d;
+}
+
+// ==========================================
+// DAILY MORNING DIGEST (STAGE 5)
+// ==========================================
+// Run setupMorningDigestTrigger() ONCE from the editor to schedule the 7:30 AM email.
+// (Google runs daily triggers within about 15 minutes of the chosen time.)
+function setupMorningDigestTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'sendMorningDigest')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('sendMorningDigest')
+    .timeBased()
+    .everyDays(1)
+    .atHour(DIGEST_HOUR)
+    .nearMinute(DIGEST_MINUTE)
+    .inTimezone(Session.getScriptTimeZone())
+    .create();
+  Logger.log("Morning digest scheduled for about " + DIGEST_HOUR + ":" + DIGEST_MINUTE + " daily.");
+}
+
+function sendMorningDigest() {
+  const tz = Session.getScriptTimeZone();
+  const now = new Date();
+  const todayStr = Utilities.formatDate(now, tz, 'yyyy-MM-dd');
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+
+  // 1. Open tasks from Google Tasks: overdue and due today
+  const openTasks = listOpenTasks_();
+  const overdue = openTasks.filter(t => t.due && t.due.slice(0, 10) < todayStr);
+  const dueToday = openTasks.filter(t => t.due && t.due.slice(0, 10) === todayStr);
+  const openIds = {};
+  openTasks.forEach(t => { openIds[t.id] = true; });
+
+  // 2. High-priority tasks created in the last 24 hours that are still open
+  const sinceMs = now.getTime() - 24 * 60 * 60 * 1000;
+  const newHigh = [];
+  const tasksSheet = ss.getSheetByName(TASKS_SHEET_NAME);
+  if (tasksSheet && tasksSheet.getLastRow() > 1) {
+    tasksSheet.getRange(2, 1, tasksSheet.getLastRow() - 1, 11).getValues().forEach(r => {
+      const created = r[10] instanceof Date ? r[10].getTime() : 0;
+      if (created >= sinceMs && r[5] === 'High' && openIds[String(r[7])]) {
+        newHigh.push({ title: r[2], link: r[8] });
+      }
+    });
+  }
+
+  // 3. Follow-ups: still waiting, and nudged in the last 24 hours
+  const waiting = [];
+  const fuSheet = ss.getSheetByName(FOLLOWUPS_SHEET_NAME);
+  if (fuSheet && fuSheet.getLastRow() > 1) {
+    fuSheet.getRange(2, 1, fuSheet.getLastRow() - 1, FOLLOWUP_HEADERS.length).getValues().forEach(r => {
+      if (r[7] === 'Waiting') {
+        waiting.push({ title: r[3] + ': ' + (r[5] || r[4]),
+                       link: r[9],
+                       extra: 'nudge ' + Utilities.formatDate(new Date(r[6]), tz, 'EEE d MMM') });
+      }
+    });
+  }
+
+  const sections = [
+    { heading: '🔥 New high-priority tasks (last 24h)', items: newHigh },
+    { heading: '⏰ Overdue', items: overdue.map(taskToItem_) },
+    { heading: '📅 Due today', items: dueToday.map(taskToItem_) },
+    { heading: '⏳ Waiting on replies', items: waiting }
+  ];
+
+  const total = sections.reduce((n, s) => n + s.items.length, 0);
+  const dateLabel = Utilities.formatDate(now, tz, 'EEEE d MMMM');
+  const subject = DIGEST_SUBJECT + ' – ' + dateLabel +
+                  (overdue.length ? ' (' + overdue.length + ' overdue)' : '');
+
+  let html = '<div style="font-family:Arial,sans-serif;font-size:14px;color:#222">' +
+             '<h2 style="margin:0 0 4px">Good morning ☀️</h2>' +
+             '<p style="margin:0 0 16px;color:#666">' + escapeHtml_(dateLabel) + ' · ' +
+             openTasks.length + ' open task(s)</p>';
+  let text = 'Good morning. ' + dateLabel + ' · ' + openTasks.length + ' open task(s)\n';
+
+  sections.forEach(s => {
+    html += '<h3 style="margin:16px 0 6px">' + s.heading + ' (' + s.items.length + ')</h3>';
+    text += '\n' + s.heading + ' (' + s.items.length + ')\n';
+    if (s.items.length === 0) {
+      html += '<p style="margin:0;color:#999">Nothing here.</p>';
+      return;
+    }
+    html += '<ul style="margin:0;padding-left:20px">';
+    s.items.slice(0, 25).forEach(item => {
+      const label = escapeHtml_(item.title) + (item.extra ? ' <span style="color:#999">(' + escapeHtml_(item.extra) + ')</span>' : '');
+      html += '<li style="margin:3px 0">' + (item.link ? '<a href="' + escapeHtml_(item.link) + '">' + label + '</a>' : label) + '</li>';
+      text += '- ' + item.title + (item.extra ? ' (' + item.extra + ')' : '') + '\n';
+    });
+    html += '</ul>';
+  });
+
+  html += '<p style="margin-top:20px"><a href="https://tasks.google.com/">Open Google Tasks</a></p></div>';
+
+  GmailApp.sendEmail(MY_EMAIL, subject, text, { htmlBody: html, name: 'SparkDo Mail' });
+  Logger.log("Morning digest sent (" + total + " item(s)).");
+}
+
+function listOpenTasks_() {
+  const all = [];
+  let pageToken;
+  do {
+    const res = Tasks.Tasks.list('@default', { showCompleted: false, maxResults: 100, pageToken: pageToken });
+    (res.items || []).forEach(t => all.push(t));
+    pageToken = res.nextPageToken;
+  } while (pageToken);
+  return all;
+}
+
+function taskToItem_(t) {
+  const linkMatch = String(t.notes || '').match(/https:\/\/mail\.google\.com\/\S+/);
+  return {
+    title: t.title,
+    link: linkMatch ? linkMatch[0] : '',
+    extra: t.due ? 'due ' + t.due.slice(0, 10) : ''
+  };
+}
+
+function escapeHtml_(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
 // ==========================================
@@ -631,7 +760,7 @@ function createAttachmentsTask_(info) {
 
   Logger.log("Attachments task created: " + title);
   return [Utilities.getUuid(), info.threadId, title, notes, '', 'Low', true, taskId, emailLink,
-          savedFiles.map(f => f.url).join('\n')];
+          savedFiles.map(f => f.url).join('\n'), new Date()];
 }
 
 // "Jane Smith <jane@x.com>" -> "Jane Smith"; bare address -> address
@@ -908,7 +1037,7 @@ function gmailThreadLink_(threadId) {
 }
 
 // Columns added after the original 7 in 'Extracted Tasks' (A-G). Later stages append here.
-const TASKS_EXTRA_HEADERS = { 8: 'Task ID', 9: 'Email Link', 10: 'Attachments' };
+const TASKS_EXTRA_HEADERS = { 8: 'Task ID', 9: 'Email Link', 10: 'Attachments', 11: 'Created At' };
 
 // Writes any missing header names into row 1 without touching existing ones
 function ensureHeaders_(sheet, headersByColumn) {
