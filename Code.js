@@ -27,6 +27,12 @@ const NEWSLETTER_LABEL_NAME = 'Newsletters';  // archived newsletters stay finda
 const ARCHIVE_NEWSLETTERS = true;             // set to false to only label newsletters, never archive
 const LABEL_CLEANUP_EVERY_MINUTES = 15;
 
+// Attachment extraction (Stage 3)
+const ATTACHMENTS_FOLDER_NAME = 'SparkDo Mail Attachments'; // in My Drive, with YYYY-MM subfolders
+const MIN_IMAGE_BYTES = 30 * 1024;      // smaller images are treated as logos / signature icons
+const SKIP_ATTACHMENT_TYPES = /\.(ics|vcf|p7s|asc|sig)$/i;  // calendar invites, vCards, signatures
+const SKIP_ATTACHMENT_NAMES = /^(image\d{3}|logo|signature|banner|icon|facebook|linkedin|twitter|instagram|outlook)/i;
+
 // ==========================================
 // MAIN FUNCTION
 // ==========================================
@@ -89,9 +95,11 @@ function runSync_() {
                      msg.getPlainBody().replace(/\s+/g, ' ').trim().substring(0, 1200) + '\n';
     });
 
+    const marker = props.getProperty(MARKER_PREFIX + threadId);
     const info = {
       thread: thread,
       threadId: threadId,
+      previousMessageId: marker ? marker.split('|')[0] : '',
       lastMessageId: lastMessage.getId(),
       direction: direction,
       sender: sender,
@@ -182,7 +190,11 @@ function runSync_() {
 
     if (hasTask) {
       const emailLink = gmailThreadLink_(info.threadId);
-      const taskId = createGoogleTask(aiResult.taskTitle, aiResult.taskNotes, aiResult.dueDate, emailLink);
+      const savedFiles = saveNewAttachments_(info);
+      const attachmentNotes = savedFiles.length === 0 ? '' :
+        '📎 Attachments:\n' + savedFiles.map(f => '• ' + f.name + ': ' + f.url).join('\n');
+      const notesWithFiles = [aiResult.taskNotes, attachmentNotes].filter(Boolean).join('\n\n');
+      const taskId = createGoogleTask(aiResult.taskTitle, notesWithFiles, aiResult.dueDate, emailLink);
       Logger.log("Task Created (" + Boolean(taskId) + "): " + aiResult.taskTitle);
 
       taskLogRows.push([
@@ -194,7 +206,8 @@ function runSync_() {
         aiResult.priority || "Medium",
         Boolean(taskId),
         taskId,
-        emailLink
+        emailLink,
+        savedFiles.map(f => f.url).join('\n')
       ]);
 
       if (taskId) actionThreads.push(info.thread);
@@ -408,6 +421,70 @@ function pruneThreadMarkers_() {
     }
   });
   if (removed > 0) Logger.log("Removed " + removed + " old thread marker(s).");
+}
+
+// ==========================================
+// ATTACHMENT EXTRACTION (STAGE 3)
+// ==========================================
+// Saves real attachments from messages that arrived since the thread was last processed
+// (received mail only) to Drive: SparkDo Mail Attachments / YYYY-MM / file.
+// Returns [{ name, url }]. Files stay private to you.
+function saveNewAttachments_(info) {
+  const saved = [];
+  try {
+    const messages = info.thread.getMessages();
+    let startIdx = 0;
+    if (info.previousMessageId) {
+      const prevIdx = messages.findIndex(m => m.getId() === info.previousMessageId);
+      startIdx = prevIdx + 1;
+    }
+    // Never reach further back than the 2 messages the AI read
+    startIdx = Math.max(startIdx, messages.length - 2);
+
+    messages.slice(startIdx).forEach(msg => {
+      if (isFromMe_(msg.getFrom())) return;
+      msg.getAttachments({ includeInlineImages: false, includeAttachments: true }).forEach(att => {
+        if (!isRealAttachment_(att)) return;
+        const folder = getMonthFolder_(msg.getDate());
+        const datePrefix = Utilities.formatDate(msg.getDate(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+        const file = folder.createFile(att.copyBlob()).setName(datePrefix + ' ' + att.getName());
+        file.setDescription('From: ' + msg.getFrom() + '\nSubject: ' + msg.getSubject() +
+                            '\nEmail: ' + gmailThreadLink_(info.threadId));
+        saved.push({ name: att.getName(), url: file.getUrl() });
+      });
+    });
+    if (saved.length > 0) Logger.log("Saved " + saved.length + " attachment(s) to Drive.");
+  } catch (e) {
+    Logger.log("Attachment save error: " + e.toString());
+  }
+  return saved;
+}
+
+function isRealAttachment_(att) {
+  const name = att.getName() || '';
+  const type = att.getContentType() || '';
+  if (!name || SKIP_ATTACHMENT_TYPES.test(name) || /calendar|pkcs7|vcard/i.test(type)) return false;
+  if (type.indexOf('image/') === 0) {
+    if (att.getSize() < MIN_IMAGE_BYTES) return false;      // logos, social icons
+    if (SKIP_ATTACHMENT_NAMES.test(name)) return false;      // image001.png etc.
+  }
+  return true;
+}
+
+function getMonthFolder_(date) {
+  const props = PropertiesService.getScriptProperties();
+  let root = null;
+  const rootId = props.getProperty('ATTACHMENTS_FOLDER_ID');
+  if (rootId) {
+    try { root = DriveApp.getFolderById(rootId); if (root.isTrashed()) root = null; } catch (e) { root = null; }
+  }
+  if (!root) {
+    root = DriveApp.createFolder(ATTACHMENTS_FOLDER_NAME);
+    props.setProperty('ATTACHMENTS_FOLDER_ID', root.getId());
+  }
+  const monthName = Utilities.formatDate(date, Session.getScriptTimeZone(), 'yyyy-MM');
+  const existing = root.getFoldersByName(monthName);
+  return existing.hasNext() ? existing.next() : root.createFolder(monthName);
 }
 
 // ==========================================
@@ -642,7 +719,7 @@ function gmailThreadLink_(threadId) {
 }
 
 // Columns added after the original 7 in 'Extracted Tasks' (A-G). Later stages append here.
-const TASKS_EXTRA_HEADERS = { 8: 'Task ID', 9: 'Email Link' };
+const TASKS_EXTRA_HEADERS = { 8: 'Task ID', 9: 'Email Link', 10: 'Attachments' };
 
 // Writes any missing header names into row 1 without touching existing ones
 function ensureHeaders_(sheet, headersByColumn) {
