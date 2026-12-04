@@ -45,6 +45,11 @@ const DIGEST_SUBJECT = 'SparkDo Morning Digest';  // these emails are ignored by
 const DIGEST_HOUR = 7;                            // 7:30 AM in the script's time zone
 const DIGEST_MINUTE = 30;
 
+// Meeting prep briefings (Stage 7)
+const PREP_CONTEXT_EMAILS = 8;     // past email threads with the person to summarise
+const PREP_CONTEXT_FILES = 8;      // Drive files shared with / by the person
+const PREP_MARKER_PREFIX = 'P_';   // Script Property: one prep task per meeting
+
 // Feedback loop (Stage 6)
 const CORRECTIONS_SHEET_NAME = 'AI Corrections';  // created automatically; the AI learns from it
 const MAX_FEW_SHOT_EXAMPLES = 15;                 // most recent corrections included in each prompt
@@ -240,6 +245,14 @@ function runSync_() {
 
     if (info.direction === 'Outbound' && aiResult.awaitingReply === true) {
       followUpRows.push(buildFollowUpRow_(info, aiResult));
+    }
+
+    if (aiResult.meetingConfirmed === true) {
+      const prepRow = createMeetingPrepTask_(info, aiResult);
+      if (prepRow) {
+        taskLogRows.push(prepRow);
+        actionThreads.push(info.thread);
+      }
     }
 
     if (hasTask) {
@@ -468,7 +481,13 @@ function pruneThreadMarkers_() {
   const all = props.getProperties();
   const cutoff = Date.now() - MARKER_DAYS_TO_KEEP * 24 * 60 * 60 * 1000;
   let removed = 0;
+  const prepCutoff = Date.now() - 60 * 24 * 60 * 60 * 1000;
   Object.keys(all).forEach(key => {
+    // Meeting-prep markers: P_<email>_<day> = <epochMs>, kept 60 days
+    if (key.indexOf(PREP_MARKER_PREFIX) === 0) {
+      if (Number(all[key]) < prepCutoff) { props.deleteProperty(key); removed++; }
+      return;
+    }
     if (key.indexOf(MARKER_PREFIX) !== 0) return;
     const savedAt = Number(all[key].split('|')[1]);
     if (!savedAt || savedAt < cutoff) {
@@ -595,6 +614,182 @@ function addBusinessDays_(date, days) {
 }
 
 // ==========================================
+// MEETING PREP BRIEFINGS (STAGE 7)
+// ==========================================
+// When an email confirms an upcoming meeting, gather past emails and Drive files
+// involving that person, have the AI summarise them, and create a
+// "Prep for [meeting]" Google Task due on the meeting day. The calendar event
+// itself is NOT changed (so other guests never see your notes).
+// Returns a task-log row, or null.
+function createMeetingPrepTask_(info, aiResult) {
+  try {
+    const personEmail = extractEmail_(aiResult.meetingWith) ||
+      extractEmail_(info.direction === 'Inbound' ? info.sender : info.recipient);
+    if (!personEmail || personEmail === String(MY_EMAIL).toLowerCase()) return null;
+
+    const meetingDate = parseLocalDateTime_(aiResult.meetingStart);
+    if (!meetingDate) return null;
+    const todayStart = new Date(); todayStart.setHours(0, 0, 0, 0);
+    if (meetingDate < todayStart) return null; // already happened
+
+    // One prep task per person per meeting day
+    const dayStr = Utilities.formatDate(meetingDate, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+    const props = PropertiesService.getScriptProperties();
+    const markerKey = PREP_MARKER_PREFIX + personEmail + '_' + dayStr;
+    if (props.getProperty(markerKey)) return null;
+
+    const event = findCalendarEvent_(meetingDate, personEmail, aiResult.meetingTitle);
+    const pastEmails = gatherPastEmails_(personEmail, info.threadId);
+    const files = gatherSharedFiles_(personEmail);
+
+    const summary = summariseMeetingContext_(aiResult, personEmail, pastEmails, files) ||
+                    '(AI summary unavailable. See the emails and files below.)';
+
+    const meetingTitle = aiResult.meetingTitle || (event ? event.getTitle() : 'meeting');
+    const title = 'Prep for ' + meetingTitle + ' with ' + senderName_(info.direction === 'Inbound' ? info.sender : personEmail);
+    const when = event
+      ? Utilities.formatDate(event.getStartTime(), Session.getScriptTimeZone(), 'EEE d MMM, h:mm a')
+      : aiResult.meetingStart;
+
+    let notes = '🗓 ' + when + (event ? '\n' + calendarEventLink_(event) : '\n(Not found in your calendar yet)') +
+                '\n\n📝 Prep note:\n' + summary;
+    if (pastEmails.length) notes += '\n\n✉️ Recent emails:\n' + pastEmails.slice(0, 5).map(e => '• ' + e.subject + ': ' + e.link).join('\n');
+    if (files.length) notes += '\n\n📁 Files:\n' + files.slice(0, 5).map(f => '• ' + f.name + ': ' + f.url).join('\n');
+
+    const emailLink = gmailThreadLink_(info.threadId);
+    const taskId = createGoogleTask(title.substring(0, 200), notes.substring(0, 8000), dayStr, emailLink);
+    if (!taskId) return null;
+
+    props.setProperty(markerKey, String(Date.now()));
+    Logger.log("Meeting prep task created: " + title);
+    return [Utilities.getUuid(), info.threadId, title, notes, dayStr, 'Medium', true, taskId, emailLink, '', new Date()];
+  } catch (e) {
+    Logger.log("Meeting prep error: " + e.toString());
+    return null;
+  }
+}
+
+// 'YYYY-MM-DDTHH:MM' or 'YYYY-MM-DD' in the script's time zone
+function parseLocalDateTime_(s) {
+  const m = String(s || '').match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?/);
+  if (!m) return null;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4] || 9), Number(m[5] || 0));
+}
+
+// Looks for the event on that day: guest email first, then title words
+function findCalendarEvent_(date, personEmail, title) {
+  const start = new Date(date); start.setHours(0, 0, 0, 0);
+  const end = new Date(start); end.setDate(end.getDate() + 1);
+  const events = CalendarApp.getDefaultCalendar().getEvents(start, end);
+  const byGuest = events.filter(ev => ev.getGuestList().some(g => g.getEmail().toLowerCase() === personEmail));
+  if (byGuest.length) return byGuest[0];
+  const words = String(title || '').toLowerCase().split(/\W+/).filter(w => w.length > 3);
+  return events.filter(ev => words.some(w => ev.getTitle().toLowerCase().indexOf(w) !== -1))[0] || null;
+}
+
+function calendarEventLink_(event) {
+  const eid = Utilities.base64Encode(event.getId().split('@')[0] + ' ' + CalendarApp.getDefaultCalendar().getId())
+    .replace(/=+$/, '');
+  return 'https://www.google.com/calendar/event?eid=' + eid;
+}
+
+function gatherPastEmails_(personEmail, excludeThreadId) {
+  const threads = GmailApp.search('from:' + personEmail + ' OR to:' + personEmail, 0, PREP_CONTEXT_EMAILS + 1);
+  return threads
+    .filter(t => t.getId() !== excludeThreadId)
+    .slice(0, PREP_CONTEXT_EMAILS)
+    .map(t => {
+      const last = t.getMessages().pop();
+      return {
+        subject: t.getFirstMessageSubject() || '(No Subject)',
+        date: Utilities.formatDate(last.getDate(), Session.getScriptTimeZone(), 'd MMM yyyy'),
+        snippet: last.getPlainBody().replace(/\s+/g, ' ').trim().substring(0, 400),
+        link: gmailThreadLink_(t.getId())
+      };
+    });
+}
+
+function gatherSharedFiles_(personEmail) {
+  const files = [];
+  try {
+    const q = "trashed = false and ('" + personEmail + "' in owners or '" + personEmail + "' in writers or '" +
+              personEmail + "' in readers)";
+    const it = DriveApp.searchFiles(q);
+    while (it.hasNext() && files.length < PREP_CONTEXT_FILES) {
+      const f = it.next();
+      files.push({ name: f.getName(), url: f.getUrl(),
+                   updated: Utilities.formatDate(f.getLastUpdated(), Session.getScriptTimeZone(), 'd MMM yyyy') });
+    }
+  } catch (e) {
+    Logger.log("Drive search error: " + e.toString());
+  }
+  return files;
+}
+
+function summariseMeetingContext_(aiResult, personEmail, pastEmails, files) {
+  if (pastEmails.length === 0 && files.length === 0) return 'No earlier emails or shared files with ' + personEmail + '.';
+  const prompt =
+    "Write a short meeting prep note for " + MY_EMAIL + ".\n" +
+    "Meeting: " + (aiResult.meetingTitle || 'meeting') + " with " + personEmail + " on " + aiResult.meetingStart + ".\n" +
+    "Using ONLY the context below, give: (1) who they are / the relationship in one line, " +
+    "(2) 3-5 bullet points of relevant history, open items and commitments, (3) 2-3 suggested talking points. " +
+    "Plain text, under 180 words, no markdown headings.\n\n" +
+    "Past emails:\n" + pastEmails.map(e => '- [' + e.date + '] ' + e.subject + ': ' + e.snippet).join('\n') +
+    "\n\nShared Drive files:\n" + (files.map(f => '- ' + f.name + ' (updated ' + f.updated + ')').join('\n') || '- none');
+
+  let text = callAiText_(prompt, PRIMARY_API_KEY);
+  if (!text && BACKUP_API_KEY) text = callAiText_(prompt, BACKUP_API_KEY);
+  return text;
+}
+
+// Plain-text AI call (no JSON schema), routed by key type like the batch call
+function callAiText_(prompt, apiKey) {
+  const key = (apiKey || '').trim();
+  if (!key) return '';
+  try {
+    if (key.indexOf('sk-ant-') === 0) {
+      const res = UrlFetchApp.fetch('https://api.anthropic.com/v1/messages', {
+        method: 'post',
+        contentType: 'application/json',
+        headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+        payload: JSON.stringify({
+          model: CLAUDE_MODEL,
+          max_tokens: 4000,
+          output_config: { effort: 'low' },
+          messages: [{ role: 'user', content: prompt }]
+        }),
+        muteHttpExceptions: true
+      });
+      if (res.getResponseCode() !== 200) {
+        Logger.log("Claude text HTTP " + res.getResponseCode() + ": " + res.getContentText().substring(0, 300));
+        return '';
+      }
+      const json = JSON.parse(res.getContentText());
+      if (json.stop_reason !== 'end_turn') return '';
+      return json.content.filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+    }
+
+    const res = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + GEMINI_MODEL + ':generateContent', {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { 'x-goog-api-key': key },
+      payload: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }],
+                                generationConfig: { thinkingConfig: { thinkingBudget: 0 } } }),
+      muteHttpExceptions: true
+    });
+    if (res.getResponseCode() !== 200) {
+      Logger.log("Gemini text HTTP " + res.getResponseCode() + ": " + res.getContentText().substring(0, 300));
+      return '';
+    }
+    const parts = JSON.parse(res.getContentText()).candidates[0].content.parts;
+    return parts.filter(p => p.text && !p.thought).map(p => p.text).join('\n').trim();
+  } catch (e) {
+    Logger.log("AI text error: " + e.toString());
+    return '';
+  }
+}
+
+// ==========================================
 // FEEDBACK LOOP FOR AI ACCURACY (STAGE 6)
 // ==========================================
 // How to correct the AI:
@@ -640,7 +835,7 @@ function learnFromCorrections_() {
     rows.forEach(r => {
       const aiTitle = String(r[2]), taskId = String(r[7] || '');
       const created = r[10] instanceof Date ? r[10].getTime() : 0;
-      const isScriptMade = /^(Review attachment|Follow up with)/.test(aiTitle);
+      const isScriptMade = /^(Review attachment|Follow up with|Prep for )/.test(aiTitle);
 
       if (taskId && !isScriptMade && !r[11] && !r[15] && created >= cutoff) {
         const current = getTaskTitle_(taskId);
@@ -1002,6 +1197,7 @@ function buildExecutiveAssistantPrompt(emailBatch) {
     "- Outbound emails: Look for promises or commitments " + MY_EMAIL + " made to do something (e.g., 'I will send that tomorrow'). Ignore emails where " + MY_EMAIL + " is only delegating work to someone else.\n" +
     "- isNewsletter: true ONLY for newsletters, marketing, promotions or content digests with nothing personal or transactional. Receipts, invoices, bills, bookings, shipping, security/account alerts, and anything from a real person are NOT newsletters.\n" +
     "- awaitingReply: true ONLY for Outbound emails where " + MY_EMAIL + " asks someone else for something (information, a document, a decision, an answer, a quote) and is waiting on them. Not for thank-yous, FYIs or emails that close a conversation. Then set awaitingFrom to the person's first name (or email if no name) and requestSummary to a short description of what was asked; otherwise use empty strings.\n" +
+    "- meetingConfirmed: true ONLY when the latest message confirms or accepts a specific upcoming meeting/call (date agreed). Then set meetingTitle (short), meetingStart as local 'YYYY-MM-DDTHH:MM' (or 'YYYY-MM-DD' if no time), and meetingWith as the other person's email address. Otherwise use false and empty strings.\n" +
     "- Return one result for EVERY threadId in the input.\n" +
     "- Return ONLY valid JSON with NO markdown code fences or extra text, using this exact schema:\n" +
     '{\n' +
@@ -1016,7 +1212,11 @@ function buildExecutiveAssistantPrompt(emailBatch) {
     '      "isNewsletter": boolean,\n' +
     '      "awaitingReply": boolean,\n' +
     '      "awaitingFrom": "First name of the person asked (or empty string)",\n' +
-    '      "requestSummary": "What was asked for (or empty string)"\n' +
+    '      "requestSummary": "What was asked for (or empty string)",\n' +
+    '      "meetingConfirmed": boolean,\n' +
+    '      "meetingTitle": "Short meeting name (or empty string)",\n' +
+    '      "meetingStart": "YYYY-MM-DDTHH:MM or YYYY-MM-DD (or empty string)",\n' +
+    '      "meetingWith": "Other person\'s email address (or empty string)"\n' +
     '    }\n' +
     '  ]\n' +
     '}\n\n' +
@@ -1042,10 +1242,15 @@ const AI_RESULT_SCHEMA = {
           isNewsletter: { type: "boolean" },
           awaitingReply: { type: "boolean" },
           awaitingFrom: { type: "string" },
-          requestSummary: { type: "string" }
+          requestSummary: { type: "string" },
+          meetingConfirmed: { type: "boolean" },
+          meetingTitle: { type: "string" },
+          meetingStart: { type: "string" },
+          meetingWith: { type: "string" }
         },
         required: ["threadId", "actionRequired", "taskTitle", "taskNotes", "dueDate", "priority",
-                   "isNewsletter", "awaitingReply", "awaitingFrom", "requestSummary"],
+                   "isNewsletter", "awaitingReply", "awaitingFrom", "requestSummary",
+                   "meetingConfirmed", "meetingTitle", "meetingStart", "meetingWith"],
         additionalProperties: false
       }
     }
