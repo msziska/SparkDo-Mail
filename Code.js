@@ -45,6 +45,15 @@ const DIGEST_SUBJECT = 'SparkDo Morning Digest';  // these emails are ignored by
 const DIGEST_HOUR = 7;                            // 7:30 AM in the script's time zone
 const DIGEST_MINUTE = 30;
 
+// Feedback loop (Stage 6)
+const CORRECTIONS_SHEET_NAME = 'AI Corrections';  // created automatically; the AI learns from it
+const MAX_FEW_SHOT_EXAMPLES = 15;                 // most recent corrections included in each prompt
+const CORRECTION_CHECK_EVERY_MINUTES = 60;
+const TASK_EDIT_LOOKBACK_DAYS = 14;               // watch Google Tasks renames for this long
+const CORRECTION_HEADERS = ['Learned At', 'Thread ID', 'Subject', 'Email Snippet', 'AI Title', 'AI Priority',
+                            'Correct Title', 'Correct Priority', 'Should Be Task', 'Note'];
+const EMAILS_EXTRA_HEADERS = { 10: 'Should Be Task? (Y/N)', 11: 'Correct Title', 12: 'Correct Priority', 13: 'Learned' };
+
 // ==========================================
 // MAIN FUNCTION
 // ==========================================
@@ -59,6 +68,7 @@ function syncRecentEmailsToAppSheet() {
   try {
     runSync_();
     checkFollowUps_();
+    learnFromCorrections_();
     removeLabelsFromCompletedTasks_();
     cleanupOldSheetLogs();
   } finally {
@@ -585,6 +595,172 @@ function addBusinessDays_(date, days) {
 }
 
 // ==========================================
+// FEEDBACK LOOP FOR AI ACCURACY (STAGE 6)
+// ==========================================
+// How to correct the AI:
+//  - 'Extracted Tasks' sheet: fill in Correct Title (L), Correct Priority (M),
+//    Should Be Task? (N: Y/N) and/or Correction Note (O) on a bad task.
+//  - 'Emails Log' sheet: on an email that SHOULD have made a task, put Y in
+//    'Should Be Task? (Y/N)' (J), plus optionally Correct Title (K) / Correct Priority (L).
+//  - Renaming a task in Google Tasks is picked up automatically as a title correction.
+// Once an hour, new corrections are copied into the 'AI Corrections' sheet (and marked
+// 'Learned'). The most recent ones are added to every AI prompt as examples.
+function learnFromCorrections_() {
+  const props = PropertiesService.getScriptProperties();
+  const lastRun = Number(props.getProperty('LAST_CORRECTION_CHECK') || 0);
+  if (Date.now() - lastRun < CORRECTION_CHECK_EVERY_MINUTES * 60 * 1000) return;
+  props.setProperty('LAST_CORRECTION_CHECK', String(Date.now()));
+
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const tasksSheet = ss.getSheetByName(TASKS_SHEET_NAME);
+  const emailsSheet = ss.getSheetByName(EMAILS_SHEET_NAME);
+  if (!tasksSheet || !emailsSheet) return;
+  ensureHeaders_(tasksSheet, TASKS_EXTRA_HEADERS);
+  ensureHeaders_(emailsSheet, EMAILS_EXTRA_HEADERS);
+  addCorrectionDropdowns_(tasksSheet, emailsSheet);
+
+  // Subject + snippet for each thread, from the Emails Log (latest row wins)
+  const emailInfo = {};
+  const emailRows = emailsSheet.getLastRow() > 1
+    ? emailsSheet.getRange(2, 1, emailsSheet.getLastRow() - 1, 13).getValues() : [];
+  emailRows.forEach(r => {
+    emailInfo[String(r[0])] = { subject: r[4], snippet: String(r[5]).substring(0, 300) };
+  });
+
+  const learned = [];
+  const nowStamp = new Date();
+
+  // A. Google Tasks renames -> title corrections, then B. harvest task corrections
+  if (tasksSheet.getLastRow() > 1) {
+    const range = tasksSheet.getRange(2, 1, tasksSheet.getLastRow() - 1, 16);
+    const rows = range.getValues();
+    const cutoff = Date.now() - TASK_EDIT_LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
+    let changed = false;
+
+    rows.forEach(r => {
+      const aiTitle = String(r[2]), taskId = String(r[7] || '');
+      const created = r[10] instanceof Date ? r[10].getTime() : 0;
+      const isScriptMade = /^(Review attachment|Follow up with)/.test(aiTitle);
+
+      if (taskId && !isScriptMade && !r[11] && !r[15] && created >= cutoff) {
+        const current = getTaskTitle_(taskId);
+        if (current && current.trim() !== aiTitle.trim()) {
+          r[11] = current.trim();
+          r[14] = r[14] || 'Auto: renamed in Google Tasks';
+          changed = true;
+        }
+      }
+
+      const hasCorrection = r[11] || r[12] || r[13] || r[14];
+      if (hasCorrection && !r[15] && !isScriptMade) {
+        const info = emailInfo[String(r[1])] || {};
+        learned.push([nowStamp, r[1], info.subject || '', info.snippet || r[3], aiTitle, r[5],
+                      r[11] || '', r[12] || '', normaliseYesNo_(r[13]), r[14] || '']);
+        r[15] = nowStamp;
+        changed = true;
+      }
+    });
+    if (changed) range.setValues(rows);
+  }
+
+  // C. Emails the AI ignored that should have been tasks
+  if (emailRows.length > 0) {
+    const range = emailsSheet.getRange(2, 10, emailRows.length, 4);
+    const marks = range.getValues();
+    let changed = false;
+    marks.forEach((m, i) => {
+      const r = emailRows[i];
+      const hasCorrection = m[0] || m[1] || m[2];
+      if (!hasCorrection || m[3]) return;
+      learned.push([nowStamp, r[0], r[4], String(r[5]).substring(0, 300),
+                    r[7] === true ? '(task created)' : '(no task)', '',
+                    m[1] || '', m[2] || '', normaliseYesNo_(m[0]), '']);
+      m[3] = nowStamp;
+      changed = true;
+    });
+    if (changed) range.setValues(marks);
+  }
+
+  if (learned.length > 0) {
+    bulkAppendRows(getCorrectionsSheet_(ss), learned);
+    CacheService.getScriptCache().remove('FEW_SHOT');
+    Logger.log("Learned " + learned.length + " new correction(s).");
+  }
+}
+
+function getCorrectionsSheet_(ss) {
+  let sheet = ss.getSheetByName(CORRECTIONS_SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(CORRECTIONS_SHEET_NAME);
+    sheet.getRange(1, 1, 1, CORRECTION_HEADERS.length).setValues([CORRECTION_HEADERS]).setFontWeight('bold');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+// Dropdowns make corrections quick and consistent (added once)
+function addCorrectionDropdowns_(tasksSheet, emailsSheet) {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty('CORRECTION_DROPDOWNS_ADDED')) return;
+  const yesNo = SpreadsheetApp.newDataValidation().requireValueInList(['Y', 'N'], true).setAllowInvalid(true).build();
+  const priority = SpreadsheetApp.newDataValidation().requireValueInList(['High', 'Medium', 'Low'], true).setAllowInvalid(true).build();
+  tasksSheet.getRange('M2:M').setDataValidation(priority);
+  tasksSheet.getRange('N2:N').setDataValidation(yesNo);
+  emailsSheet.getRange('J2:J').setDataValidation(yesNo);
+  emailsSheet.getRange('L2:L').setDataValidation(priority);
+  props.setProperty('CORRECTION_DROPDOWNS_ADDED', 'yes');
+}
+
+function getTaskTitle_(taskId) {
+  try {
+    const t = Tasks.Tasks.get('@default', taskId);
+    return t.deleted ? '' : (t.title || '');
+  } catch (e) {
+    return '';
+  }
+}
+
+function normaliseYesNo_(v) {
+  const s = String(v || '').trim().toUpperCase();
+  if (s === 'Y' || s === 'YES' || s === 'TRUE') return 'Yes';
+  if (s === 'N' || s === 'NO' || s === 'FALSE') return 'No';
+  return '';
+}
+
+// Builds the "learn from my corrections" part of the AI prompt (cached for an hour)
+function buildFewShotSection_() {
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('FEW_SHOT');
+  if (cached !== null) return cached;
+
+  let section = '';
+  try {
+    const sheet = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(CORRECTIONS_SHEET_NAME);
+    if (sheet && sheet.getLastRow() > 1) {
+      const count = Math.min(MAX_FEW_SHOT_EXAMPLES, sheet.getLastRow() - 1);
+      const rows = sheet.getRange(sheet.getLastRow() - count + 1, 1, count, CORRECTION_HEADERS.length).getValues();
+      const lines = rows.map(r => {
+        const parts = [];
+        if (r[8] === 'No') parts.push('should NOT have been a task');
+        if (r[8] === 'Yes') parts.push('SHOULD have been a task');
+        if (r[6]) parts.push('better title: "' + r[6] + '"');
+        if (r[7]) parts.push('correct priority: ' + r[7]);
+        if (r[9]) parts.push('note: ' + r[9]);
+        return '- Email "' + r[2] + '" (' + String(r[3]).substring(0, 160).replace(/\s+/g, ' ') + '). ' +
+               'You said: ' + (r[4] || '(no task)') + (r[5] ? ' [' + r[5] + ']' : '') + '. ' +
+               'User correction: ' + (parts.join('; ') || 'see note') + '.';
+      });
+      section = "Learn from the user's past corrections of your results. Apply the same preferences to similar emails:\n" +
+                lines.join('\n') + "\n\n";
+    }
+  } catch (e) {
+    Logger.log("Few-shot load error: " + e.toString());
+  }
+  cache.put('FEW_SHOT', section, 3600);
+  return section;
+}
+
+// ==========================================
 // DAILY MORNING DIGEST (STAGE 5)
 // ==========================================
 // Run setupMorningDigestTrigger() ONCE from the editor to schedule the 7:30 AM email.
@@ -844,6 +1020,7 @@ function buildExecutiveAssistantPrompt(emailBatch) {
     '    }\n' +
     '  ]\n' +
     '}\n\n' +
+    buildFewShotSection_() +
     "Emails JSON:\n" + JSON.stringify(emailBatch);
 }
 
@@ -1037,7 +1214,9 @@ function gmailThreadLink_(threadId) {
 }
 
 // Columns added after the original 7 in 'Extracted Tasks' (A-G). Later stages append here.
-const TASKS_EXTRA_HEADERS = { 8: 'Task ID', 9: 'Email Link', 10: 'Attachments', 11: 'Created At' };
+const TASKS_EXTRA_HEADERS = { 8: 'Task ID', 9: 'Email Link', 10: 'Attachments', 11: 'Created At',
+                              12: 'Correct Title', 13: 'Correct Priority', 14: 'Should Be Task? (Y/N)',
+                              15: 'Correction Note', 16: 'Learned' };
 
 // Writes any missing header names into row 1 without touching existing ones
 function ensureHeaders_(sheet, headersByColumn) {
