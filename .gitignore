@@ -1,0 +1,10 @@
+# OS / editor
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+
+# Secrets (clasp login tokens normally live in your home folder, but just in case)
+.clasprc.json
+.env
