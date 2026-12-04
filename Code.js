@@ -162,8 +162,9 @@ function runSync_() {
     ]);
 
     if (hasTask) {
-      const taskCreated = createGoogleTask(aiResult.taskTitle, aiResult.taskNotes, aiResult.dueDate);
-      Logger.log("Task Created (" + taskCreated + "): " + aiResult.taskTitle);
+      const emailLink = gmailThreadLink_(info.threadId);
+      const taskId = createGoogleTask(aiResult.taskTitle, aiResult.taskNotes, aiResult.dueDate, emailLink);
+      Logger.log("Task Created (" + Boolean(taskId) + "): " + aiResult.taskTitle);
 
       taskLogRows.push([
         Utilities.getUuid(),
@@ -172,7 +173,9 @@ function runSync_() {
         aiResult.taskNotes || "",
         aiResult.dueDate || "",
         aiResult.priority || "Medium",
-        taskCreated
+        Boolean(taskId),
+        taskId,
+        emailLink
       ]);
     }
 
@@ -181,7 +184,9 @@ function runSync_() {
 
   // 3. Bulk write all rows to Google Sheets
   bulkAppendRows(ss.getSheetByName(EMAILS_SHEET_NAME), emailLogRows);
-  bulkAppendRows(ss.getSheetByName(TASKS_SHEET_NAME), taskLogRows);
+  const tasksSheet = ss.getSheetByName(TASKS_SHEET_NAME);
+  ensureHeaders_(tasksSheet, TASKS_EXTRA_HEADERS);
+  bulkAppendRows(tasksSheet, taskLogRows);
 
   // 4. Remember which message each thread was processed up to, and apply the ✓ label
   markProcessed_(props, label, processedThreads);
@@ -486,20 +491,45 @@ function bulkAppendRows(sheet, rows) {
   sheet.getRange(startRow, 1, rows.length, rows[0].length).setValues(rows);
 }
 
-function createGoogleTask(title, notes, dueDate) {
+// Opens the thread in the right Gmail account even if you're signed in to several
+function gmailThreadLink_(threadId) {
+  return 'https://mail.google.com/mail/u/' + encodeURIComponent(MY_EMAIL) + '/#all/' + threadId;
+}
+
+// Columns added after the original 7 in 'Extracted Tasks' (A-G). Later stages append here.
+const TASKS_EXTRA_HEADERS = { 8: 'Task ID', 9: 'Email Link' };
+
+// Writes any missing header names into row 1 without touching existing ones
+function ensureHeaders_(sheet, headersByColumn) {
+  if (!sheet) return;
+  Object.keys(headersByColumn).forEach(col => {
+    const cell = sheet.getRange(1, Number(col));
+    const current = String(cell.getValue()).trim();
+    const wanted = headersByColumn[col];
+    if (current === '') {
+      cell.setValue(wanted);
+    } else if (current !== wanted) {
+      Logger.log("Warning: '" + sheet.getName() + "' column " + col + " is '" + current + "', expected '" + wanted + "'.");
+    }
+  });
+}
+
+// Returns the new task's ID, or '' if it failed
+function createGoogleTask(title, notes, dueDate, emailLink) {
   try {
-    const taskResource = { title: title, notes: notes };
+    const fullNotes = (notes ? notes + '\n\n' : '') + (emailLink ? '📧 Open email: ' + emailLink : '');
+    const taskResource = { title: title, notes: fullNotes };
     if (dueDate && dueDate !== "") {
       const parsedDate = new Date(dueDate);
       if (!isNaN(parsedDate.getTime())) {
         taskResource.due = parsedDate.toISOString();
       }
     }
-    Tasks.Tasks.insert(taskResource, '@default');
-    return true;
+    const created = Tasks.Tasks.insert(taskResource, '@default');
+    return created.id;
   } catch (e) {
     Logger.log("Google Tasks Error: " + e.toString());
-    return false;
+    return '';
   }
 }
 
