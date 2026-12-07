@@ -20,12 +20,18 @@ const MARKER_PREFIX = 'T_';         // Script Property key prefix: T_<threadId> 
 const MARKER_DAYS_TO_KEEP = 7;
 const MY_EMAIL = Session.getActiveUser().getEmail();
 
+// Multiple tasks per email
+const MAX_TASKS_PER_EMAIL = 5;        // separate top-level tasks from one email
+const MAX_SUBTASKS_PER_TASK = 10;     // checklist steps under one task (Google Tasks allows one level)
+const LATEST_MESSAGE_CHARS = 3000;    // text of the newest message sent to the AI (lists need room)
+const EARLIER_MESSAGE_CHARS = 1200;   // text of the message before it
+
 // Newsletter labelling & archiving (Stage 2)
 const NEWSLETTER_LABEL_NAME = 'Newsletters';  // archived newsletters stay findable here
 const ARCHIVE_NEWSLETTERS = true;             // set to false to only label newsletters, never archive
 
 // Attachment extraction (Stage 3)
-const ATTACHMENTS_FOLDER_NAME = 'SparkDo Mail Attachments'; // in My Drive, with YYYY-MM subfolders
+const ATTACHMENTS_FOLDER_NAME = 'SparkDo Mail Attachments'; // in My Drive: YYYY-MM / <email thread ID> / files
 const MIN_IMAGE_BYTES = 30 * 1024;      // smaller images are treated as logos / signature icons
 const SKIP_ATTACHMENT_TYPES = /\.(ics|vcf|p7s|asc|sig)$/i;  // calendar invites, vCards, signatures
 const SKIP_ATTACHMENT_NAMES = /^(image\d{3}|logo|signature|banner|icon|facebook|linkedin|twitter|instagram|outlook)/i;
@@ -115,8 +121,9 @@ function runSync_() {
     const recentMessages = messages.slice(-2);
     let compactBody = '';
     recentMessages.forEach((msg, idx) => {
+      const limit = idx === recentMessages.length - 1 ? LATEST_MESSAGE_CHARS : EARLIER_MESSAGE_CHARS;
       compactBody += '[Msg ' + (idx + 1) + ' | From: ' + msg.getFrom() + ']: ' +
-                     msg.getPlainBody().replace(/\s+/g, ' ').trim().substring(0, 1200) + '\n';
+                     compactText_(msg.getPlainBody()).substring(0, limit) + '\n';
     });
 
     const marker = props.getProperty(MARKER_PREFIX + threadId);
@@ -153,6 +160,13 @@ function runSync_() {
       body: compactBody
     });
   });
+
+  // Tell the AI which tasks earlier messages in each thread already produced, so a reply
+  // only adds tasks for new requests
+  if (emailsToAnalyze.length > 0) {
+    const existing = existingTaskTitlesByThread_(emailsToAnalyze.map(e => e.threadId));
+    emailsToAnalyze.forEach(e => { e.existingTasks = existing[e.threadId] || []; });
+  }
 
   // 1. Auto-route to Gemini or Claude based on key prefix (with optional backup failover)
   let aiResponse = { success: true, results: {} };
@@ -204,7 +218,8 @@ function runSync_() {
       return;
     }
 
-    const hasTask = Boolean(aiResult.actionRequired === true && aiResult.taskTitle);
+    const aiTasks = aiResult.actionRequired === true ? normaliseAiTasks_(aiResult) : [];
+    const hasTask = aiTasks.length > 0;
     const isSafeNewsletter = !hasTask && isSafeToArchiveAsNewsletter_(info, aiResult);
 
     // Received mail with no task (and not a newsletter): still save its attachments
@@ -215,7 +230,7 @@ function runSync_() {
     }
 
     let status = "Ignored";
-    if (hasTask) status = "Task Created";
+    if (hasTask) status = aiTasks.length === 1 ? "Task Created" : aiTasks.length + " Tasks Created";
     else if (attachmentsTaskRow) status = "Attachments Saved";
     else if (isSafeNewsletter) status = ARCHIVE_NEWSLETTERS ? "Newsletter Archived" : "Newsletter Labelled";
 
@@ -243,27 +258,7 @@ function runSync_() {
     }
 
     if (hasTask) {
-      const emailLink = gmailThreadLink_(info.threadId);
-      const savedFiles = saveNewAttachments_(info);
-      const attachmentNotes = savedFiles.length === 0 ? '' :
-        '📎 Attachments:\n' + savedFiles.map(f => '• ' + f.name + ': ' + f.url).join('\n');
-      const notesWithFiles = [aiResult.taskNotes, attachmentNotes].filter(Boolean).join('\n\n');
-      const taskId = createGoogleTask(aiResult.taskTitle, notesWithFiles, aiResult.dueDate, emailLink);
-      Logger.log("Task Created (" + Boolean(taskId) + "): " + aiResult.taskTitle);
-
-      taskLogRows.push([
-        Utilities.getUuid(),
-        info.threadId,
-        aiResult.taskTitle,
-        aiResult.taskNotes || "",
-        aiResult.dueDate || "",
-        aiResult.priority || "Medium",
-        Boolean(taskId),
-        taskId,
-        emailLink,
-        savedFiles.map(f => f.url).join('\n'),
-        new Date()
-      ]);
+      createTasksFromEmail_(info, aiTasks).forEach(row => taskLogRows.push(row));
     }
 
     processedThreads.push(info);
@@ -283,6 +278,100 @@ function runSync_() {
 
   const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(2);
   Logger.log("Done! Processed " + processedThreads.length + " threads (" + emailsToAnalyze.length + " sent to AI) in " + elapsedSec + "s.");
+}
+
+// ==========================================
+// MULTIPLE TASKS PER EMAIL
+// ==========================================
+// Cleans up the AI's task list. Subtasks inherit their parent's due date and priority.
+function normaliseAiTasks_(aiResult) {
+  let list = Array.isArray(aiResult.tasks) ? aiResult.tasks : [];
+  if (list.length === 0 && aiResult.taskTitle) { // older single-task reply format
+    list = [{ title: aiResult.taskTitle, notes: aiResult.taskNotes, dueDate: aiResult.dueDate,
+              priority: aiResult.priority, subtasks: [] }];
+  }
+  return list
+    .filter(t => t && String(t.title || '').trim())
+    .slice(0, MAX_TASKS_PER_EMAIL)
+    .map(t => ({
+      title: String(t.title).trim().substring(0, 200),
+      notes: String(t.notes || '').trim(),
+      dueDate: String(t.dueDate || '').trim(),
+      priority: ['High', 'Medium', 'Low'].indexOf(t.priority) !== -1 ? t.priority : 'Medium',
+      subtasks: (Array.isArray(t.subtasks) ? t.subtasks : [])
+        .map(s => String((s && typeof s === 'object') ? (s.title || '') : (s || '')).trim())
+        .filter(Boolean)
+        .slice(0, MAX_SUBTASKS_PER_TASK)
+        .map(s => s.substring(0, 200))
+    }));
+}
+
+// Creates the tasks and their subtasks in Google Tasks, in the same order as the email.
+// Each top-level task starts with the email's subject and time, and links the Drive folder
+// holding the email's attachments. Returns task-log rows.
+function createTasksFromEmail_(info, aiTasks) {
+  const emailLink = gmailThreadLink_(info.threadId);
+  const saved = saveNewAttachments_(info);
+  const header = emailHeaderLine_(info.subject, info.timestamp);
+  const rows = [];
+  let previousTaskId = '';
+
+  aiTasks.forEach(t => {
+    const notes = [header, t.notes, attachmentsNote_(saved)].filter(Boolean).join('\n\n');
+    const taskId = createGoogleTask(t.title, notes, t.dueDate, { previous: previousTaskId });
+    Logger.log("Task Created (" + Boolean(taskId) + "): " + t.title +
+               (t.subtasks.length ? " [" + t.subtasks.length + " subtask(s)]" : ""));
+    rows.push(taskLogRow_(info.threadId, t.title, t.notes, t.dueDate, t.priority, taskId, emailLink,
+                           saved ? saved.folderUrl : '', ''));
+    if (!taskId) return;
+    previousTaskId = taskId;
+
+    let previousSubId = '';
+    t.subtasks.forEach(sub => {
+      const subId = createGoogleTask(sub, '', t.dueDate, { parent: taskId, previous: previousSubId });
+      rows.push(taskLogRow_(info.threadId, sub, '', t.dueDate, t.priority, subId, emailLink, '', taskId));
+      if (subId) previousSubId = subId;
+    });
+  });
+  return rows;
+}
+
+// One 'Extracted Tasks' row. Subtasks also fill Parent Task ID (column Q).
+function taskLogRow_(threadId, title, notes, dueDate, priority, taskId, emailLink, attachments, parentTaskId) {
+  const row = [Utilities.getUuid(), threadId, title, notes || '', dueDate || '', priority || 'Medium',
+               Boolean(taskId), taskId || '', emailLink, attachments || '', new Date()];
+  if (parentTaskId) row.push('', '', '', '', '', parentTaskId);
+  return row;
+}
+
+// Titles of top-level tasks already logged for these threads (so replies don't duplicate them)
+function existingTaskTitlesByThread_(threadIds) {
+  const result = {};
+  try {
+    const wanted = {};
+    threadIds.forEach(id => { wanted[id] = true; });
+    const sheet = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(TASKS_SHEET_NAME);
+    if (!sheet || sheet.getLastRow() < 2) return result;
+    const width = Math.min(17, sheet.getLastColumn());
+    sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues().forEach(r => {
+      const threadId = String(r[1]);
+      if (!wanted[threadId] || !r[2] || r[16]) return; // r[16] = Parent Task ID (subtask)
+      (result[threadId] = result[threadId] || []).push(String(r[2]));
+    });
+  } catch (e) {
+    Logger.log("Existing task lookup error: " + e.toString());
+  }
+  return result;
+}
+
+// Keeps line breaks (so numbered and bulleted lists stay visible) but squeezes extra spacing
+function compactText_(text) {
+  return String(text || '')
+    .replace(/\r/g, '')
+    .replace(/[ \t ]+/g, ' ')
+    .replace(/ ?\n ?/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 // ==========================================
@@ -486,10 +575,9 @@ function checkFollowUps_() {
     if (now < new Date(r[6])) return; // not due yet
 
     const title = 'Follow up with ' + r[3];
-    const notes = 'No reply to "' + r[4] + '" (sent ' +
-      Utilities.formatDate(sentAt, Session.getScriptTimeZone(), 'EEE d MMM') + ').' +
+    const notes = emailHeaderLine_(r[4], sentAt) + '\n\nNo reply yet.' +
       (r[5] ? '\nYou asked: ' + r[5] : '');
-    const taskId = createGoogleTask(title, notes, '', r[9]);
+    const taskId = createGoogleTask(title, notes, '');
     sheet.getRange(rowNum, 8, 1, 2).setValues([['Nudged', taskId]]);
 
     if (taskId) {
@@ -555,13 +643,13 @@ function createMeetingPrepTask_(info, aiResult) {
       ? Utilities.formatDate(event.getStartTime(), Session.getScriptTimeZone(), 'EEE d MMM, h:mm a')
       : aiResult.meetingStart;
 
-    let notes = '🗓 ' + when + (event ? '\n' + calendarEventLink_(event) : '\n(Not found in your calendar yet)') +
+    let notes = emailHeaderLine_(info.subject, info.timestamp) + '\n\n🗓 ' + when + (event ? '\n' + calendarEventLink_(event) : '\n(Not found in your calendar yet)') +
                 '\n\n📝 Prep note:\n' + summary;
     if (pastEmails.length) notes += '\n\n✉️ Recent emails:\n' + pastEmails.slice(0, 5).map(e => '• ' + e.subject + ': ' + e.link).join('\n');
     if (files.length) notes += '\n\n📁 Files:\n' + files.slice(0, 5).map(f => '• ' + f.name + ': ' + f.url).join('\n');
 
     const emailLink = gmailThreadLink_(info.threadId);
-    const taskId = createGoogleTask(title.substring(0, 200), notes.substring(0, 8000), dayStr, emailLink);
+    const taskId = createGoogleTask(title.substring(0, 200), notes.substring(0, 8000), dayStr);
     if (!taskId) return null;
 
     props.setProperty(markerKey, String(Date.now()));
@@ -886,19 +974,24 @@ function sendMorningDigest() {
 
   // 1. Open tasks from Google Tasks: overdue and due today
   const openTasks = listOpenTasks_();
-  const overdue = openTasks.filter(t => t.due && t.due.slice(0, 10) < todayStr);
-  const dueToday = openTasks.filter(t => t.due && t.due.slice(0, 10) === todayStr);
+  // Subtasks are left out: their parent task already represents the job
+  const overdue = openTasks.filter(t => !t.parent && t.due && t.due.slice(0, 10) < todayStr);
+  const dueToday = openTasks.filter(t => !t.parent && t.due && t.due.slice(0, 10) === todayStr);
   const openIds = {};
   openTasks.forEach(t => { openIds[t.id] = true; });
 
   // 2. High-priority tasks created in the last 24 hours that are still open
   const sinceMs = now.getTime() - 24 * 60 * 60 * 1000;
   const newHigh = [];
+  const emailLinkByTaskId = {}; // task notes no longer hold the email link; the sheet does
   const tasksSheet = ss.getSheetByName(TASKS_SHEET_NAME);
   if (tasksSheet && tasksSheet.getLastRow() > 1) {
-    tasksSheet.getRange(2, 1, tasksSheet.getLastRow() - 1, 11).getValues().forEach(r => {
+    const width = Math.min(17, tasksSheet.getLastColumn());
+    tasksSheet.getRange(2, 1, tasksSheet.getLastRow() - 1, width).getValues().forEach(r => {
+      if (r[7] && r[8]) emailLinkByTaskId[String(r[7])] = String(r[8]);
       const created = r[10] instanceof Date ? r[10].getTime() : 0;
-      if (created >= sinceMs && r[5] === 'High' && openIds[String(r[7])]) {
+      const isSubtask = Boolean(r[16]);
+      if (created >= sinceMs && !isSubtask && r[5] === 'High' && openIds[String(r[7])]) {
         newHigh.push({ title: r[2], link: r[8] });
       }
     });
@@ -919,8 +1012,8 @@ function sendMorningDigest() {
 
   const sections = [
     { heading: '🔥 New high-priority tasks (last 24h)', items: newHigh },
-    { heading: '⏰ Overdue', items: overdue.map(taskToItem_) },
-    { heading: '📅 Due today', items: dueToday.map(taskToItem_) },
+    { heading: '⏰ Overdue', items: overdue.map(t => taskToItem_(t, emailLinkByTaskId)) },
+    { heading: '📅 Due today', items: dueToday.map(t => taskToItem_(t, emailLinkByTaskId)) },
     { heading: '⏳ Waiting on replies', items: waiting }
   ];
 
@@ -968,11 +1061,12 @@ function listOpenTasks_() {
   return all;
 }
 
-function taskToItem_(t) {
+function taskToItem_(t, emailLinkByTaskId) {
+  // Older tasks have the link in their notes; newer ones only in the 'Extracted Tasks' sheet
   const linkMatch = String(t.notes || '').match(/https:\/\/mail\.google\.com\/\S+/);
   return {
     title: t.title,
-    link: linkMatch ? linkMatch[0] : '',
+    link: (emailLinkByTaskId && emailLinkByTaskId[t.id]) || (linkMatch ? linkMatch[0] : ''),
     extra: t.due ? 'due ' + t.due.slice(0, 10) : ''
   };
 }
@@ -985,10 +1079,12 @@ function escapeHtml_(s) {
 // ATTACHMENT EXTRACTION (STAGE 3)
 // ==========================================
 // Saves real attachments from messages that arrived since the thread was last processed
-// (received mail only) to Drive: SparkDo Mail Attachments / YYYY-MM / file.
-// Returns [{ name, url }]. Files stay private to you.
+// (received mail only) to Drive, one folder per email:
+//   SparkDo Mail Attachments / YYYY-MM / <email thread ID> / file
+// Returns { names, folderUrl }, or null if nothing was saved. Files stay private to you.
 function saveNewAttachments_(info) {
-  const saved = [];
+  const names = [];
+  let emailFolder = null;
   try {
     const messages = info.thread.getMessages();
     let startIdx = 0;
@@ -1003,39 +1099,62 @@ function saveNewAttachments_(info) {
       if (isFromMe_(msg.getFrom())) return;
       msg.getAttachments({ includeInlineImages: false, includeAttachments: true }).forEach(att => {
         if (!isRealAttachment_(att)) return;
-        const folder = getMonthFolder_(msg.getDate());
-        const datePrefix = Utilities.formatDate(msg.getDate(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
-        const file = folder.createFile(att.copyBlob()).setName(datePrefix + ' ' + att.getName());
+        if (!emailFolder) emailFolder = getEmailFolder_(msg.getDate(), info);
+        const file = emailFolder.createFile(att.copyBlob()).setName(att.getName());
         file.setDescription('From: ' + msg.getFrom() + '\nSubject: ' + msg.getSubject() +
                             '\nEmail: ' + gmailThreadLink_(info.threadId));
-        saved.push({ name: att.getName(), url: file.getUrl() });
+        names.push(att.getName());
       });
     });
-    if (saved.length > 0) Logger.log("Saved " + saved.length + " attachment(s) to Drive.");
+    if (names.length > 0) Logger.log("Saved " + names.length + " attachment(s) to Drive.");
   } catch (e) {
     Logger.log("Attachment save error: " + e.toString());
   }
-  return saved;
+  return names.length > 0 ? { names: names, folderUrl: emailFolder.getUrl() } : null;
+}
+
+// SparkDo Mail Attachments / YYYY-MM / <thread ID>. Later replies in the same thread
+// (in the same month) add their files to the same folder.
+function getEmailFolder_(date, info) {
+  const monthFolder = getMonthFolder_(date);
+  const existing = monthFolder.getFoldersByName(info.threadId);
+  if (existing.hasNext()) return existing.next();
+  const folder = monthFolder.createFolder(info.threadId);
+  folder.setDescription('Subject: ' + info.subject + '\nFrom: ' + info.sender);
+  return folder;
+}
+
+// "📁 Attachments (3): <folder link>" for task notes ('' if nothing was saved)
+function attachmentsNote_(saved) {
+  if (!saved) return '';
+  return '📁 Attachments (' + saved.names.length + '): ' + saved.names.join(', ') + '\n' + saved.folderUrl;
+}
+
+// First line of a task's notes: the email's subject and when it was sent
+function emailHeaderLine_(subject, when) {
+  const date = when instanceof Date ? when : new Date(when);
+  const time = isNaN(date.getTime()) ? '' :
+    ' · ' + Utilities.formatDate(date, Session.getScriptTimeZone(), 'EEE d MMM, h:mm a');
+  return '✉️ ' + (subject || '(No Subject)') + time;
 }
 
 // For received emails that have attachments but no other task.
 // Saves the files and creates "Review attachments from [Name]". Returns the task-log row, or null.
 function createAttachmentsTask_(info) {
-  const savedFiles = saveNewAttachments_(info);
-  if (savedFiles.length === 0) return null;
+  const saved = saveNewAttachments_(info);
+  if (!saved) return null;
 
   const fromName = senderName_(info.sender);
-  const title = 'Review attachment' + (savedFiles.length > 1 ? 's' : '') + ' from ' + fromName +
-                ': ' + savedFiles.map(f => f.name).join(', ').substring(0, 80);
-  const notes = 'Subject: ' + info.subject + '\n\n📎 Attachments:\n' +
-                savedFiles.map(f => '• ' + f.name + ': ' + f.url).join('\n');
+  const title = 'Review attachment' + (saved.names.length > 1 ? 's' : '') + ' from ' + fromName +
+                ': ' + saved.names.join(', ').substring(0, 80);
+  const notes = emailHeaderLine_(info.subject, info.timestamp) + '\n\n' + attachmentsNote_(saved);
   const emailLink = gmailThreadLink_(info.threadId);
-  const taskId = createGoogleTask(title, notes, '', emailLink);
+  const taskId = createGoogleTask(title, notes, '');
   if (!taskId) return null;
 
   Logger.log("Attachments task created: " + title);
   return [Utilities.getUuid(), info.threadId, title, notes, '', 'Low', true, taskId, emailLink,
-          savedFiles.map(f => f.url).join('\n'), new Date()];
+          saved.folderUrl, new Date()];
 }
 
 // "Jane Smith <jane@x.com>" -> "Jane Smith"; bare address -> address
@@ -1094,7 +1213,7 @@ function routeBatchToAI(emailBatch, apiKey) {
 }
 
 function buildExecutiveAssistantPrompt(emailBatch) {
-  return "You are an executive assistant for " + MY_EMAIL + ". Analyze the following array of email threads and determine for EACH thread whether there is a clear, actionable to-do task specifically for " + MY_EMAIL + ".\n\n" +
+  return "You are an executive assistant for " + MY_EMAIL + ". Analyze the following array of email threads and determine for EACH thread whether there are clear, actionable to-do tasks specifically for " + MY_EMAIL + ".\n\n" +
     "Rules:\n" +
     "- Inbound emails: Look for direct requests, questions needing a reply, or tasks assigned to " + MY_EMAIL + ". Ignore newsletters, receipts, promotions, and purely informational FYIs.\n" +
     "- isBulkMail=true means the email was sent to a mailing list. It is usually a newsletter, but invoices due, bookings, account problems and client-system notifications can still need action.\n" +
@@ -1102,6 +1221,13 @@ function buildExecutiveAssistantPrompt(emailBatch) {
     "- isNewsletter: true ONLY for newsletters, marketing, promotions or content digests with nothing personal or transactional. Receipts, invoices, bills, bookings, shipping, security/account alerts, and anything from a real person are NOT newsletters.\n" +
     "- awaitingReply: true ONLY for Outbound emails where " + MY_EMAIL + " asks someone else for something (information, a document, a decision, an answer, a quote) and is waiting on them. Not for thank-yous, FYIs or emails that close a conversation. Then set awaitingFrom to the person's first name (or email if no name) and requestSummary to a short description of what was asked; otherwise use empty strings.\n" +
     "- meetingConfirmed: true ONLY when the latest message confirms or accepts a specific upcoming meeting/call (date agreed). Then set meetingTitle (short), meetingStart as local 'YYYY-MM-DDTHH:MM' (or 'YYYY-MM-DD' if no time), and meetingWith as the other person's email address. Otherwise use false and empty strings.\n" +
+    "- tasks: every separate action for " + MY_EMAIL + " in the email, laid out the way the email is:\n" +
+    "  * A single request -> ONE task with no subtasks.\n" +
+    "  * Unrelated requests (different topics, deadlines or people, e.g. 'send the invoice' and 'also book Friday's call') -> SEPARATE tasks, each with its own dueDate and priority. At most " + MAX_TASKS_PER_EMAIL + ".\n" +
+    "  * Several steps or items that all belong to one job (a numbered or bulleted checklist, 'for the launch, please: ...') -> ONE task whose title names the job, with each step as a short verb-first subtask. At most " + MAX_SUBTASKS_PER_TASK + ". Subtasks share the task's due date and priority.\n" +
+    "  * Do not invent subtasks for a simple request, and do not split one request into several tasks.\n" +
+    "  * existingTasks lists tasks already created from earlier messages in this thread. Do NOT return those again; only return tasks for NEW requests. If there is nothing new, set actionRequired to false.\n" +
+    "  * If actionRequired is false, tasks must be an empty array.\n" +
     "- Return one result for EVERY threadId in the input.\n" +
     "- Return ONLY valid JSON with NO markdown code fences or extra text, using this exact schema:\n" +
     '{\n' +
@@ -1109,10 +1235,15 @@ function buildExecutiveAssistantPrompt(emailBatch) {
     '    {\n' +
     '      "threadId": "exact threadId from input",\n' +
     '      "actionRequired": boolean,\n' +
-    '      "taskTitle": "Verb-first concise task title (or empty string)",\n' +
-    '      "taskNotes": "Brief context summary (or empty string)",\n' +
-    '      "dueDate": "YYYY-MM-DD based on email timestamp if a deadline is mentioned, otherwise empty string",\n' +
-    '      "priority": "High, Medium, or Low",\n' +
+    '      "tasks": [\n' +
+    '        {\n' +
+    '          "title": "Verb-first concise task title",\n' +
+    '          "notes": "Brief context summary (or empty string)",\n' +
+    '          "dueDate": "YYYY-MM-DD based on email timestamp if a deadline is mentioned, otherwise empty string",\n' +
+    '          "priority": "High, Medium, or Low",\n' +
+    '          "subtasks": ["Verb-first step", "..."]\n' +
+    '        }\n' +
+    '      ],\n' +
     '      "isNewsletter": boolean,\n' +
     '      "awaitingReply": boolean,\n' +
     '      "awaitingFrom": "First name of the person asked (or empty string)",\n' +
@@ -1139,10 +1270,21 @@ const AI_RESULT_SCHEMA = {
         properties: {
           threadId: { type: "string" },
           actionRequired: { type: "boolean" },
-          taskTitle: { type: "string" },
-          taskNotes: { type: "string" },
-          dueDate: { type: "string" },
-          priority: { type: "string", enum: ["High", "Medium", "Low"] },
+          tasks: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                title: { type: "string" },
+                notes: { type: "string" },
+                dueDate: { type: "string" },
+                priority: { type: "string", enum: ["High", "Medium", "Low"] },
+                subtasks: { type: "array", items: { type: "string" } }
+              },
+              required: ["title", "notes", "dueDate", "priority", "subtasks"],
+              additionalProperties: false
+            }
+          },
           isNewsletter: { type: "boolean" },
           awaitingReply: { type: "boolean" },
           awaitingFrom: { type: "string" },
@@ -1152,7 +1294,7 @@ const AI_RESULT_SCHEMA = {
           meetingStart: { type: "string" },
           meetingWith: { type: "string" }
         },
-        required: ["threadId", "actionRequired", "taskTitle", "taskNotes", "dueDate", "priority",
+        required: ["threadId", "actionRequired", "tasks",
                    "isNewsletter", "awaitingReply", "awaitingFrom", "requestSummary",
                    "meetingConfirmed", "meetingTitle", "meetingStart", "meetingWith"],
         additionalProperties: false
@@ -1313,19 +1455,22 @@ function isFromMe_(fromHeader) {
 
 function bulkAppendRows(sheet, rows) {
   if (!sheet || !rows || rows.length === 0) return;
+  // Rows can differ in length (e.g. subtasks fill an extra column); pad them to match
+  const width = Math.max.apply(null, rows.map(r => r.length));
+  const padded = rows.map(r => r.length === width ? r : r.concat(new Array(width - r.length).fill('')));
   const startRow = sheet.getLastRow() + 1;
-  sheet.getRange(startRow, 1, rows.length, rows[0].length).setValues(rows);
+  sheet.getRange(startRow, 1, padded.length, width).setValues(padded);
 }
 
-// Opens the thread in the right Gmail account even if you're signed in to several
+// Opens the thread in the inbox view, in the right Gmail account even if you're signed in to several
 function gmailThreadLink_(threadId) {
-  return 'https://mail.google.com/mail/u/' + encodeURIComponent(MY_EMAIL) + '/#all/' + threadId;
+  return 'https://mail.google.com/mail/u/' + encodeURIComponent(MY_EMAIL) + '/#inbox/' + threadId;
 }
 
 // Columns added after the original 7 in 'Extracted Tasks' (A-G). Later stages append here.
 const TASKS_EXTRA_HEADERS = { 8: 'Task ID', 9: 'Email Link', 10: 'Attachments', 11: 'Created At',
                               12: 'Correct Title', 13: 'Correct Priority', 14: 'Should Be Task? (Y/N)',
-                              15: 'Correction Note', 16: 'Learned' };
+                              15: 'Correction Note', 16: 'Learned', 17: 'Parent Task ID' };
 
 // Writes any missing header names into row 1 without touching existing ones
 function ensureHeaders_(sheet, headersByColumn) {
@@ -1342,18 +1487,21 @@ function ensureHeaders_(sheet, headersByColumn) {
   });
 }
 
-// Returns the new task's ID, or '' if it failed
-function createGoogleTask(title, notes, dueDate, emailLink) {
+// Returns the new task's ID, or '' if it failed.
+// position (optional): { parent: taskId } makes a subtask; { previous: taskId } places it after that task.
+function createGoogleTask(title, notes, dueDate, position) {
   try {
-    const fullNotes = (notes ? notes + '\n\n' : '') + (emailLink ? '📧 Open email: ' + emailLink : '');
-    const taskResource = { title: title, notes: fullNotes };
+    const taskResource = { title: title, notes: notes || '' };
     if (dueDate && dueDate !== "") {
       const parsedDate = new Date(dueDate);
       if (!isNaN(parsedDate.getTime())) {
         taskResource.due = parsedDate.toISOString();
       }
     }
-    const created = Tasks.Tasks.insert(taskResource, '@default');
+    const placement = {};
+    if (position && position.parent) placement.parent = position.parent;
+    if (position && position.previous) placement.previous = position.previous;
+    const created = Tasks.Tasks.insert(taskResource, '@default', placement);
     return created.id;
   } catch (e) {
     Logger.log("Google Tasks Error: " + e.toString());

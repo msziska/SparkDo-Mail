@@ -12,9 +12,10 @@ uploaded to Google with [clasp](https://github.com/google/clasp).
 | Feature | What it does |
 |---|---|
 | Task extraction | Claude or Gemini reads new threads and creates Google Tasks for real to-dos |
-| Email link | Every task's notes end with a link back to the email |
+| Multiple tasks | Unrelated requests in one email become separate tasks; a checklist for one job becomes one task with subtasks (subtasks share the task's due date and priority). Replies only add tasks for new requests |
+| Email details | Each task's notes start with the email's subject and the time it was sent (the email link is kept in the *Extracted Tasks* sheet) |
 | Newsletter archiving | Safe newsletters are labelled `Newsletters` and archived (only mailing-list mail the AI calls a newsletter, with no task, from a sender you've never emailed) |
-| Attachments | Real attachments from received mail are saved to Drive `SparkDo Mail Attachments/YYYY-MM`; links go in the task, or a "Review attachments" task is created |
+| Attachments | Real attachments from received mail are saved to Drive `SparkDo Mail Attachments/YYYY-MM/<email thread ID>`, one folder per email; the task links that folder, or a "Review attachments" task is created |
 | Follow-up nudges | When you ask someone for something and nobody replies within 3 business days, a "Follow up with [Name]" task is created |
 | Morning digest | ~7:30 AM email: new high-priority tasks, overdue, due today, waiting on replies |
 | Learns from corrections | Your corrections in the Sheet (and task renames) are fed back to the AI as examples |
@@ -25,7 +26,7 @@ uploaded to Google with [clasp](https://github.com/google/clasp).
 | Sheet | Contents |
 |---|---|
 | Emails Log | Every processed thread. Columns J–L are for corrections |
-| Extracted Tasks | Every task created. Columns L–O are for corrections |
+| Extracted Tasks | Every task and subtask created. Columns L–O are for corrections; Q (Parent Task ID) is filled for subtasks |
 | Follow-Ups | Requests you're waiting on (created automatically) |
 | AI Corrections | What the AI has learned (created automatically). Delete a row to make it forget |
 
