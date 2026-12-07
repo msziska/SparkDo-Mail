@@ -13,7 +13,6 @@ uploaded to Google with [clasp](https://github.com/google/clasp).
 |---|---|
 | Task extraction | Claude or Gemini reads new threads and creates Google Tasks for real to-dos |
 | Email link | Every task's notes end with a link back to the email |
-| Red "!" label | Threads with an open task get a red `!` label; it's removed once all their tasks are completed |
 | Newsletter archiving | Safe newsletters are labelled `Newsletters` and archived (only mailing-list mail the AI calls a newsletter, with no task, from a sender you've never emailed) |
 | Attachments | Real attachments from received mail are saved to Drive `SparkDo Mail Attachments/YYYY-MM`; links go in the task, or a "Review attachments" task is created |
 | Follow-up nudges | When you ask someone for something and nobody replies within 3 business days, a "Follow up with [Name]" task is created |
@@ -41,7 +40,6 @@ In the Task Sync editor (open the Sheet, then Extensions > Apps Script):
 3. **Run `setupMorningDigestTrigger` once** to schedule the morning email.
 4. Make sure there's a time-driven trigger running `syncRecentEmailsToAppSheet`
    (Triggers, the clock icon, e.g. every 5 minutes).
-5. Optional: if a `!` label already existed, run `fixActionLabelColor` once.
 
 API keys are never stored in the code (this repo is public).
 

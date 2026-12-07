@@ -20,12 +20,9 @@ const MARKER_PREFIX = 'T_';         // Script Property key prefix: T_<threadId> 
 const MARKER_DAYS_TO_KEEP = 7;
 const MY_EMAIL = Session.getActiveUser().getEmail();
 
-// Smart labelling & archiving (Stage 2)
-const ACTION_LABEL_NAME = '!';                // shown on threads that have an open task
-const ACTION_LABEL_COLOR = { backgroundColor: '#cc3a21', textColor: '#ffffff' }; // white on red (Gmail palette)
+// Newsletter labelling & archiving (Stage 2)
 const NEWSLETTER_LABEL_NAME = 'Newsletters';  // archived newsletters stay findable here
 const ARCHIVE_NEWSLETTERS = true;             // set to false to only label newsletters, never archive
-const LABEL_CLEANUP_EVERY_MINUTES = 15;
 
 // Attachment extraction (Stage 3)
 const ATTACHMENTS_FOLDER_NAME = 'SparkDo Mail Attachments'; // in My Drive, with YYYY-MM subfolders
@@ -74,7 +71,6 @@ function syncRecentEmailsToAppSheet() {
     runSync_();
     checkFollowUps_();
     learnFromCorrections_();
-    removeLabelsFromCompletedTasks_();
     cleanupOldSheetLogs();
   } finally {
     lock.releaseLock();
@@ -172,7 +168,6 @@ function runSync_() {
   const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   const tasksSheet = ss.getSheetByName(TASKS_SHEET_NAME);
   const taskLogRows = [];
-  const actionThreads = [];
 
   // No-reply senders (receipts, invoices, statements) skip the AI, but their
   // attachments are still saved, with a "Review attachments" task
@@ -182,14 +177,12 @@ function runSync_() {
     autoIgnoredRows[i][7] = true;
     autoIgnoredRows[i][8] = "Attachments Saved";
     taskLogRows.push(taskRow);
-    actionThreads.push(info.thread);
   });
 
   if (!aiResponse.success) {
     bulkAppendRows(ss.getSheetByName(EMAILS_SHEET_NAME), autoIgnoredRows);
     ensureHeaders_(tasksSheet, TASKS_EXTRA_HEADERS);
     bulkAppendRows(tasksSheet, taskLogRows);
-    applyActionLabel_(actionThreads);
     markProcessed_(props, label, autoIgnoredThreads);
     Logger.log("AI temporarily unavailable. Left " + emailsToAnalyze.length + " email(s) to retry on next run.");
     return;
@@ -218,10 +211,7 @@ function runSync_() {
     let attachmentsTaskRow = null;
     if (!hasTask && !isSafeNewsletter && info.direction === 'Inbound') {
       attachmentsTaskRow = createAttachmentsTask_(info);
-      if (attachmentsTaskRow) {
-        taskLogRows.push(attachmentsTaskRow);
-        actionThreads.push(info.thread);
-      }
+      if (attachmentsTaskRow) taskLogRows.push(attachmentsTaskRow);
     }
 
     let status = "Ignored";
@@ -249,10 +239,7 @@ function runSync_() {
 
     if (aiResult.meetingConfirmed === true) {
       const prepRow = createMeetingPrepTask_(info, aiResult);
-      if (prepRow) {
-        taskLogRows.push(prepRow);
-        actionThreads.push(info.thread);
-      }
+      if (prepRow) taskLogRows.push(prepRow);
     }
 
     if (hasTask) {
@@ -277,15 +264,12 @@ function runSync_() {
         savedFiles.map(f => f.url).join('\n'),
         new Date()
       ]);
-
-      if (taskId) actionThreads.push(info.thread);
     }
 
     processedThreads.push(info);
   });
 
-  // Red "!" on threads with a new task; label + archive safe newsletters
-  applyActionLabel_(actionThreads);
+  // Label + archive safe newsletters
   labelAndArchiveNewsletters_(newsletterThreads);
 
   // 3. Bulk write all rows to Google Sheets
@@ -302,35 +286,8 @@ function runSync_() {
 }
 
 // ==========================================
-// SMART LABELING & ARCHIVING (STAGE 2)
+// NEWSLETTER LABELING & ARCHIVING (STAGE 2)
 // ==========================================
-// Creates the "!" label in red (or fixes its colour) using the Gmail advanced service.
-function getActionLabel_() {
-  let label = GmailApp.getUserLabelByName(ACTION_LABEL_NAME);
-  if (label) return label;
-
-  Gmail.Users.Labels.create({
-    name: ACTION_LABEL_NAME,
-    labelListVisibility: 'labelShow',
-    messageListVisibility: 'show',
-    color: ACTION_LABEL_COLOR
-  }, 'me');
-  return GmailApp.getUserLabelByName(ACTION_LABEL_NAME);
-}
-
-// Run once by hand if the "!" label already existed and isn't red yet
-function fixActionLabelColor() {
-  const existing = Gmail.Users.Labels.list('me').labels.filter(l => l.name === ACTION_LABEL_NAME).pop();
-  if (!existing) { getActionLabel_(); return; }
-  Gmail.Users.Labels.patch({ color: ACTION_LABEL_COLOR }, 'me', existing.id);
-  Logger.log("'" + ACTION_LABEL_NAME + "' label colour set.");
-}
-
-function applyActionLabel_(threads) {
-  if (threads.length === 0) return;
-  getActionLabel_().addToThreads(threads);
-}
-
 // Archives only when ALL of these are true, so important mail is never hidden:
 //  - it was received (not sent by you) and has no task
 //  - it's mailing-list mail (List-Unsubscribe header)
@@ -361,56 +318,6 @@ function extractEmail_(fromHeader) {
   const match = String(fromHeader).match(/<([^>]+)>/);
   const email = (match ? match[1] : String(fromHeader)).trim().toLowerCase();
   return /^[^\s@]+@[^\s@]+$/.test(email) ? email : '';
-}
-
-// Removes "!" from a thread once every task created from it is completed (or deleted).
-// Runs at most every LABEL_CLEANUP_EVERY_MINUTES.
-function removeLabelsFromCompletedTasks_() {
-  const props = PropertiesService.getScriptProperties();
-  const lastRun = Number(props.getProperty('LAST_LABEL_CLEANUP') || 0);
-  if (Date.now() - lastRun < LABEL_CLEANUP_EVERY_MINUTES * 60 * 1000) return;
-
-  const actionLabel = GmailApp.getUserLabelByName(ACTION_LABEL_NAME);
-  if (!actionLabel) {
-    props.setProperty('LAST_LABEL_CLEANUP', String(Date.now()));
-    return;
-  }
-
-  // Which threads have which tasks (Extracted Tasks: B = Thread ID, H = Task ID)
-  const sheet = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(TASKS_SHEET_NAME);
-  if (!sheet || sheet.getLastRow() < 2) return;
-  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 8).getValues();
-  const tasksByThread = {};
-  rows.forEach(r => {
-    const threadId = String(r[1]), taskId = String(r[7] || '');
-    if (!taskId) return;
-    (tasksByThread[threadId] = tasksByThread[threadId] || []).push(taskId);
-  });
-
-  // Look at threads currently carrying "!"
-  const labelled = actionLabel.getThreads(0, 100);
-  let removed = 0;
-  labelled.forEach(thread => {
-    const taskIds = tasksByThread[thread.getId()];
-    if (!taskIds) return; // label added by hand, or older than the log; leave it alone
-    if (taskIds.every(isTaskDone_)) {
-      actionLabel.removeFromThread(thread);
-      removed++;
-    }
-  });
-
-  props.setProperty('LAST_LABEL_CLEANUP', String(Date.now()));
-  if (removed > 0) Logger.log("Removed '" + ACTION_LABEL_NAME + "' from " + removed + " thread(s) with completed tasks.");
-}
-
-function isTaskDone_(taskId) {
-  try {
-    const task = Tasks.Tasks.get('@default', taskId);
-    return task.status === 'completed' || task.deleted === true;
-  } catch (e) {
-    // Task no longer exists (deleted and purged)
-    return /not found|404/i.test(String(e));
-  }
 }
 
 // ==========================================
@@ -503,7 +410,7 @@ function pruneThreadMarkers_() {
 // ==========================================
 // When you send an email asking someone for something, it's logged in 'Follow-Ups'.
 // If nobody else has replied in the thread after 3 business days, a
-// "Follow up with [Name]" task is created (with the red "!" label on the thread).
+// "Follow up with [Name]" task is created.
 function buildFollowUpRow_(info, aiResult) {
   const sentAt = new Date(info.timestamp);
   const name = aiResult.awaitingFrom || extractEmail_(info.recipient) || info.recipient;
@@ -561,7 +468,6 @@ function checkFollowUps_() {
 
   const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, FOLLOWUP_HEADERS.length).getValues();
   const now = new Date();
-  const nudgedThreads = [];
   const taskLogRows = [];
 
   data.forEach((r, i) => {
@@ -587,8 +493,7 @@ function checkFollowUps_() {
     sheet.getRange(rowNum, 8, 1, 2).setValues([['Nudged', taskId]]);
 
     if (taskId) {
-      nudgedThreads.push(thread);
-      // Also log it in 'Extracted Tasks' so the "!" is removed when the task is done
+      // Also log it in 'Extracted Tasks'
       taskLogRows.push([Utilities.getUuid(), threadId, title, notes, '', 'Medium', true, taskId, r[9], '', new Date()]);
     }
   });
@@ -597,7 +502,6 @@ function checkFollowUps_() {
     const tasksSheet = ss.getSheetByName(TASKS_SHEET_NAME);
     ensureHeaders_(tasksSheet, TASKS_EXTRA_HEADERS);
     bulkAppendRows(tasksSheet, taskLogRows);
-    applyActionLabel_(nudgedThreads);
     Logger.log("Created " + taskLogRows.length + " follow-up nudge task(s).");
   }
 }

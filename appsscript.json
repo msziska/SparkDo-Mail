@@ -6,11 +6,6 @@
         "userSymbol": "Tasks",
         "version": "v1",
         "serviceId": "tasks"
-      },
-      {
-        "userSymbol": "Gmail",
-        "version": "v1",
-        "serviceId": "gmail"
       }
     ]
   },
