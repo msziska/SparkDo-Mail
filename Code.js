@@ -18,6 +18,9 @@ const SEARCH_PAGE_SIZE = 50;        // threads fetched per search page while loo
 const MAX_THREADS_SCANNED = 200;    // safety cap on how far back each run looks
 const MARKER_PREFIX = 'T_';         // Script Property key prefix: T_<threadId> = <lastMessageId>|<epochMs>
 const MARKER_DAYS_TO_KEEP = 7;
+// Gmail files Google Group mail under the Forums tab, which is skipped. Mail from these
+// group addresses is processed anyway (matched with Gmail's list: search).
+const FORUMS_GROUPS_TO_INCLUDE = ['support@webbird.com.au'];
 const MY_EMAIL = Session.getActiveUser().getEmail();
 
 // Multiple tasks per email
@@ -415,7 +418,9 @@ function extractEmail_(fromHeader) {
 // A thread is "processed" up to a specific message. When someone replies, the thread
 // has a new last message, so it is picked up again (the old ✓-label check missed these).
 function findUnprocessedThreads_(props, label) {
-  const query = '(in:inbox OR in:sent) -category:promotions -category:social -category:forums ' +
+  const forumsFilter = '(-category:forums' +
+    FORUMS_GROUPS_TO_INCLUDE.map(g => ' OR list:' + g).join('') + ')';
+  const query = '(in:inbox OR in:sent) -category:promotions -category:social ' + forumsFilter + ' ' +
                 '-subject:"' + DIGEST_SUBJECT + '" newer_than:1d';
   const allProps = props.getProperties();
   const isFirstRun = !allProps['TRACKING_V2_STARTED'];
