@@ -23,9 +23,8 @@ const MARKER_DAYS_TO_KEEP = 7;
 const FORUMS_GROUPS_TO_INCLUDE = ['support@webbird.com.au'];
 const MY_EMAIL = Session.getActiveUser().getEmail();
 
-// Multiple tasks per email
-const MAX_TASKS_PER_EMAIL = 5;        // separate top-level tasks from one email
-const MAX_SUBTASKS_PER_TASK = 10;     // checklist steps under one task (Google Tasks allows one level)
+// One task per email; separate requests and checklist steps become its subtasks
+const MAX_SUBTASKS_PER_TASK = 10;     // subtasks under the email's task (Google Tasks allows one level)
 const LATEST_MESSAGE_CHARS = 3000;    // text of the newest message sent to the AI (lists need room)
 const EARLIER_MESSAGE_CHARS = 1200;   // text of the message before it
 
@@ -284,18 +283,19 @@ function runSync_() {
 }
 
 // ==========================================
-// MULTIPLE TASKS PER EMAIL
+// ONE TASK PER EMAIL, WITH SUBTASKS
 // ==========================================
-// Cleans up the AI's task list. Subtasks inherit their parent's due date and priority.
+// Cleans up the AI's task list into at most ONE task per email. If the AI still returns
+// several tasks, the extra ones become subtasks of the first (earliest due date, highest
+// priority wins). Subtasks inherit the task's due date and priority.
 function normaliseAiTasks_(aiResult) {
   let list = Array.isArray(aiResult.tasks) ? aiResult.tasks : [];
   if (list.length === 0 && aiResult.taskTitle) { // older single-task reply format
     list = [{ title: aiResult.taskTitle, notes: aiResult.taskNotes, dueDate: aiResult.dueDate,
               priority: aiResult.priority, subtasks: [] }];
   }
-  return list
+  list = list
     .filter(t => t && String(t.title || '').trim())
-    .slice(0, MAX_TASKS_PER_EMAIL)
     .map(t => ({
       title: String(t.title).trim().substring(0, 200),
       notes: String(t.notes || '').trim(),
@@ -304,9 +304,21 @@ function normaliseAiTasks_(aiResult) {
       subtasks: (Array.isArray(t.subtasks) ? t.subtasks : [])
         .map(s => String((s && typeof s === 'object') ? (s.title || '') : (s || '')).trim())
         .filter(Boolean)
-        .slice(0, MAX_SUBTASKS_PER_TASK)
         .map(s => s.substring(0, 200))
     }));
+  if (list.length === 0) return [];
+
+  const main = list[0];
+  const rank = { High: 0, Medium: 1, Low: 2 };
+  list.slice(1).forEach(t => {
+    main.subtasks.push(t.title);
+    main.subtasks = main.subtasks.concat(t.subtasks);
+    if (t.notes) main.notes = [main.notes, t.notes].filter(Boolean).join('\n');
+    if (t.dueDate && (!main.dueDate || t.dueDate < main.dueDate)) main.dueDate = t.dueDate;
+    if (rank[t.priority] < rank[main.priority]) main.priority = t.priority;
+  });
+  main.subtasks = main.subtasks.slice(0, MAX_SUBTASKS_PER_TASK);
+  return [main];
 }
 
 // Creates the tasks and their subtasks in Google Tasks, in the same order as the email.
@@ -1226,11 +1238,10 @@ function buildExecutiveAssistantPrompt(emailBatch) {
     "- isNewsletter: true ONLY for newsletters, marketing, promotions or content digests with nothing personal or transactional. Receipts, invoices, bills, bookings, shipping, security/account alerts, and anything from a real person are NOT newsletters.\n" +
     "- awaitingReply: true ONLY for Outbound emails where " + MY_EMAIL + " asks someone else for something (information, a document, a decision, an answer, a quote) and is waiting on them. Not for thank-yous, FYIs or emails that close a conversation. Then set awaitingFrom to the person's first name (or email if no name) and requestSummary to a short description of what was asked; otherwise use empty strings.\n" +
     "- meetingConfirmed: true ONLY when the latest message confirms or accepts a specific upcoming meeting/call (date agreed). Then set meetingTitle (short), meetingStart as local 'YYYY-MM-DDTHH:MM' (or 'YYYY-MM-DD' if no time), and meetingWith as the other person's email address. Otherwise use false and empty strings.\n" +
-    "- tasks: every separate action for " + MY_EMAIL + " in the email, laid out the way the email is:\n" +
+    "- tasks: at most ONE task per email (an array with a single item), covering every action for " + MY_EMAIL + " in it:\n" +
     "  * A single request -> ONE task with no subtasks.\n" +
-    "  * Unrelated requests (different topics, deadlines or people, e.g. 'send the invoice' and 'also book Friday's call') -> SEPARATE tasks, each with its own dueDate and priority. At most " + MAX_TASKS_PER_EMAIL + ".\n" +
-    "  * Several steps or items that all belong to one job (a numbered or bulleted checklist, 'for the launch, please: ...') -> ONE task whose title names the job, with each step as a short verb-first subtask. At most " + MAX_SUBTASKS_PER_TASK + ". Subtasks share the task's due date and priority.\n" +
-    "  * Do not invent subtasks for a simple request, and do not split one request into several tasks.\n" +
+    "  * Several requests or steps (separate asks, or a numbered/bulleted checklist) -> ONE task whose title names the overall job (e.g. 'Action Sam's website requests'), with each request or step as a short verb-first subtask. At most " + MAX_SUBTASKS_PER_TASK + " subtasks; group small related items together rather than listing every tiny detail. Use the earliest deadline as dueDate and the highest priority. Put any per-item deadlines in the subtask text.\n" +
+    "  * Do not invent subtasks for a simple request.\n" +
     "  * existingTasks lists tasks already created from earlier messages in this thread. Do NOT return those again; only return tasks for NEW requests. If there is nothing new, set actionRequired to false.\n" +
     "  * If actionRequired is false, tasks must be an empty array.\n" +
     "- Return one result for EVERY threadId in the input.\n" +

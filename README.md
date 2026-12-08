@@ -12,7 +12,7 @@ uploaded to Google with [clasp](https://github.com/google/clasp).
 | Feature | What it does |
 |---|---|
 | Task extraction | Claude or Gemini reads new threads and creates Google Tasks for real to-dos |
-| Multiple tasks | Unrelated requests in one email become separate tasks; a checklist for one job becomes one task with subtasks (subtasks share the task's due date and priority). Replies only add tasks for new requests |
+| One task per email | Each email becomes at most one task. Several requests or checklist steps become its subtasks (up to 10, sharing the task's earliest due date and highest priority). Replies only add a task for new requests |
 | Email details | Each task's notes start with the email's subject and the time it was sent (the email link is kept in the *Extracted Tasks* sheet) |
 | Newsletter archiving | Safe newsletters are labelled `Newsletters` and archived (only mailing-list mail the AI calls a newsletter, with no task, from a sender you've never emailed) |
 | Attachments | Real attachments from received mail are saved to Drive `SparkDo Mail Attachments/YYYY-MM/<email thread ID>`, one folder per email; the task links that folder, or a "Review attachments" task is created |
