@@ -1028,22 +1028,22 @@ function sendMorningDigest() {
   }
 
   const sections = [
-    { heading: '⏰ Overdue', items: overdue.map(t => taskToItem_(t, emailLinkByTaskId)) },
-    { heading: '📅 Due today', items: dueToday.map(t => taskToItem_(t, emailLinkByTaskId)) },
-    { heading: '🆕 Latest tasks', items: latest },
-    { heading: '⏳ Waiting on replies', items: waiting }
+    { heading: '(!) Overdue', items: overdue.map(t => taskToItem_(t, emailLinkByTaskId)) },
+    { heading: '[>] Due today', items: dueToday.map(t => taskToItem_(t, emailLinkByTaskId)) },
+    { heading: '(+) Latest tasks', items: latest },
+    { heading: '(...) Waiting on replies', items: waiting }
   ];
 
   const total = sections.reduce((n, s) => n + s.items.length, 0);
   const dateLabel = Utilities.formatDate(now, tz, 'EEEE d MMMM');
-  const subject = DIGEST_SUBJECT + ' – ' + dateLabel +
+  const subject = DIGEST_SUBJECT + ' - ' + dateLabel +
                   (overdue.length ? ' (' + overdue.length + ' overdue)' : '');
 
   let html = '<div style="font-family:Arial,sans-serif;font-size:14px;color:#222">' +
-             '<h2 style="margin:0 0 4px">Good morning ☀️</h2>' +
-             '<p style="margin:0 0 16px;color:#666">' + escapeHtml_(dateLabel) + ' · ' +
+             '<h2 style="margin:0 0 4px">Good morning :)</h2>' +
+             '<p style="margin:0 0 16px;color:#666">' + escapeHtml_(dateLabel) + ' | ' +
              openTasks.length + ' open task(s)</p>';
-  let text = 'Good morning. ' + dateLabel + ' · ' + openTasks.length + ' open task(s)\n';
+  let text = 'Good morning :) ' + dateLabel + ' | ' + openTasks.length + ' open task(s)\n';
 
   sections.forEach(s => {
     html += '<h3 style="margin:16px 0 6px">' + s.heading + ' (' + s.items.length + ')</h3>';
