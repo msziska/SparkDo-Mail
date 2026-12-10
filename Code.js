@@ -997,9 +997,9 @@ function sendMorningDigest() {
   const openIds = {};
   openTasks.forEach(t => { openIds[t.id] = true; });
 
-  // 2. High-priority tasks created in the last 24 hours that are still open
+  // 2. Latest tasks: created in the last 24 hours and still open
   const sinceMs = now.getTime() - 24 * 60 * 60 * 1000;
-  const newHigh = [];
+  const latest = [];
   const emailLinkByTaskId = {}; // task notes no longer hold the email link; the sheet does
   const tasksSheet = ss.getSheetByName(TASKS_SHEET_NAME);
   if (tasksSheet && tasksSheet.getLastRow() > 1) {
@@ -1008,8 +1008,8 @@ function sendMorningDigest() {
       if (r[7] && r[8]) emailLinkByTaskId[String(r[7])] = String(r[8]);
       const created = r[10] instanceof Date ? r[10].getTime() : 0;
       const isSubtask = Boolean(r[16]);
-      if (created >= sinceMs && !isSubtask && r[5] === 'High' && openIds[String(r[7])]) {
-        newHigh.push({ title: r[2], link: r[8] });
+      if (created >= sinceMs && !isSubtask && openIds[String(r[7])]) {
+        latest.push({ title: r[2], link: r[8] });
       }
     });
   }
@@ -1028,9 +1028,9 @@ function sendMorningDigest() {
   }
 
   const sections = [
-    { heading: '🔥 New high-priority tasks (last 24h)', items: newHigh },
     { heading: '⏰ Overdue', items: overdue.map(t => taskToItem_(t, emailLinkByTaskId)) },
     { heading: '📅 Due today', items: dueToday.map(t => taskToItem_(t, emailLinkByTaskId)) },
+    { heading: '🆕 Latest tasks', items: latest },
     { heading: '⏳ Waiting on replies', items: waiting }
   ];
 

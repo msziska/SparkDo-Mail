@@ -17,7 +17,7 @@ uploaded to Google with [clasp](https://github.com/google/clasp).
 | Newsletter archiving | Safe newsletters are labelled `Newsletters` and archived (only mailing-list mail the AI calls a newsletter, with no task, from a sender you've never emailed) |
 | Attachments | Real attachments from received mail are saved to Drive `SparkDo Mail Attachments/YYYY-MM/<email thread ID>`, one folder per email; the task links that folder, or a "Review attachments" task is created |
 | Follow-up nudges | When you ask someone for something and nobody replies within 3 business days, a "Follow up with [Name]" task is created |
-| Morning digest | ~7:30 AM email: new high-priority tasks, overdue, due today, waiting on replies |
+| Morning digest | ~7:30 AM email: overdue, due today, latest tasks (new in last 24h), waiting on replies |
 | Learns from corrections | Your corrections in the Sheet (and task renames) are fed back to the AI as examples |
 | Meeting prep | When a meeting is confirmed, a "Prep for…" task with an AI summary of past emails and shared files |
 
